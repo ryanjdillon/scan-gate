@@ -80,10 +80,19 @@ func TestScanEndpointReturnsSpansAndNeverValues(t *testing.T) {
 	}
 	runes := []rune(text)
 	for _, f := range resp.Findings {
-		if len(f) != 3 {
-			t.Fatalf("finding has fields beyond start, end and rule_id: %v", f)
+		// Only offsets and the rule id: never a matched value.
+		if len(f) != 5 {
+			t.Fatalf("finding has fields beyond the offsets and rule_id: %v", f)
+		}
+		for _, k := range []string{"start", "end", "secret_start", "secret_end"} {
+			if _, ok := f[k].(float64); !ok {
+				t.Fatalf("finding field %s is not a number: %v", k, f)
+			}
 		}
 		start, end := int(f["start"].(float64)), int(f["end"].(float64))
+		if s, e := int(f["secret_start"].(float64)), int(f["secret_end"].(float64)); s != -1 && (s < start || e > end || e <= s) {
+			t.Fatalf("secret [%d,%d) outside its span [%d,%d)", s, e, start, end)
+		}
 		got := string(runes[start:end])
 		if got != pat && got != key {
 			t.Fatalf("span [%d,%d) for %v does not cover a whole secret", start, end, f["rule_id"])

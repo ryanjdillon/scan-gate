@@ -41,7 +41,7 @@ func FuzzScan(f *testing.F) {
 			RuleID: "github-pat",
 		}
 		for _, g := range got {
-			if g == want {
+			if g.Start == want.Start && g.End == want.End && g.RuleID == want.RuleID {
 				return
 			}
 		}

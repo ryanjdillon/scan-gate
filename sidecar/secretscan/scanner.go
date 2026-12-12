@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/betterleaks/betterleaks/config"
 	"github.com/betterleaks/betterleaks/detect"
@@ -21,10 +22,18 @@ const maxDecodeDepth = 5
 // Finding is one secret span: a half-open range of Unicode code points into
 // the scanned text and the rule that matched. It deliberately has no field for
 // the matched value.
+//
+// SecretStart and SecretEnd locate the captured secret inside the span, in the
+// same code point offsets: a rule such as generic-password matches
+// `password: "value"` but captures only the value. They are -1 when the secret
+// is not found verbatim in the span, for example a secret decoded from base64.
+// A client that needs the value then has no value to rely on.
 type Finding struct {
-	Start  int    `json:"start"`
-	End    int    `json:"end"`
-	RuleID string `json:"rule_id"`
+	Start       int    `json:"start"`
+	End         int    `json:"end"`
+	RuleID      string `json:"rule_id"`
+	SecretStart int    `json:"secret_start"`
+	SecretEnd   int    `json:"secret_end"`
 }
 
 // Scanner holds a Betterleaks detector built once from the default ruleset.
@@ -84,8 +93,22 @@ func (s *Scanner) Scan(ctx context.Context, text string) ([]Finding, error) {
 }
 
 type located struct {
-	start, end int
-	ruleID     string
+	start, end             int
+	secretStart, secretEnd int // -1 when the secret is not found in the span
+	ruleID                 string
+}
+
+// secretSpan finds the captured secret verbatim inside text[start:end] and
+// returns its byte range, widened to code point boundaries, or -1, -1.
+func secretSpan(text string, start, end int, secret string) (int, int) {
+	if secret == "" {
+		return -1, -1
+	}
+	i := strings.Index(text[start:end], secret)
+	if i < 0 {
+		return -1, -1
+	}
+	return widen(text, start+i, start+i+len(secret))
 }
 
 // spans converts findings' line/byte-column locations to code point offsets.
@@ -106,14 +129,21 @@ func spans(text string, findings []report.Finding) ([]Finding, error) {
 			return nil, fmt.Errorf("finding for rule %s has no valid location", f.RuleID)
 		}
 		start, end = widen(text, start, end)
-		byteSpans = append(byteSpans, located{start, end, f.RuleID})
+		secretStart, secretEnd := secretSpan(text, start, end, f.Secret)
+		byteSpans = append(byteSpans, located{start, end, secretStart, secretEnd, f.RuleID})
 		offsets = append(offsets, start, end)
+		if secretStart >= 0 {
+			offsets = append(offsets, secretStart, secretEnd)
+		}
 	}
 	runeAt := runeOffsets(text, offsets)
 	out := make([]Finding, 0, len(byteSpans))
 	seen := make(map[Finding]struct{}, len(byteSpans))
 	for _, b := range byteSpans {
-		f := Finding{Start: runeAt[b.start], End: runeAt[b.end], RuleID: b.ruleID}
+		f := Finding{Start: runeAt[b.start], End: runeAt[b.end], RuleID: b.ruleID, SecretStart: -1, SecretEnd: -1}
+		if b.secretStart >= 0 {
+			f.SecretStart, f.SecretEnd = runeAt[b.secretStart], runeAt[b.secretEnd]
+		}
 		if _, dup := seen[f]; dup {
 			continue
 		}
