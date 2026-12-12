@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import textwrap
 import unicodedata
 from unittest.mock import create_autospec
 
@@ -18,9 +19,11 @@ from corpus_detect import Span
 
 from scan_gate.config import Settings
 from scan_gate.egress.policy import (
+    MAX_REDACT_VALUES,
     RESIDUAL,
     SEPARATOR,
     SHORT,
+    TOO_MANY,
     UNLOCATED,
     EgressPolicy,
     inspect,
@@ -866,6 +869,18 @@ def test_a_json_escaped_copy_in_tool_arguments_is_refused(scanner):
             FAKE_PASSWORD_VALUE.encode().hex().upper(),
             id="hex",
         ),
+        pytest.param(
+            "p@ssW0rd:Qx9Lm",
+            "git clone https://u:p%40ssW0rd:Qx9Lm@h/",
+            id="url-partly-encoded",
+        ),
+        pytest.param("abc/def+Qx9Lm4", "?p=abc/def%2BQx9Lm4", id="url-quote-default"),
+        pytest.param("Fake&Pw<Qx9Lm4>", "Fake&amp;Pw&lt;Qx9Lm4&gt;", id="html-escaped"),
+        pytest.param(
+            FAKE_PASSWORD_VALUE,
+            textwrap.fill(base64.b64encode(f"x{FAKE_PASSWORD_VALUE}y".encode()).decode(), 7),
+            id="base64-wrapped",
+        ),
     ],
 )
 def test_a_changed_copy_is_refused(scanner, value, copy):
@@ -902,3 +917,24 @@ def test_the_residual_check_walks_deep_nesting_without_recursion(scanner):
     ).encode()
     verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
     assert _refused_as(verdict, RESIDUAL)
+
+
+def test_more_distinct_redact_only_values_than_the_cap_is_refused(scanner):
+    values = [f"Qx9Lm4Vb{i:04d}" for i in range(MAX_REDACT_VALUES + 1)]
+    lines = [f'admin_password = "{v}"' for v in values]
+
+    def spans(text: str) -> list[Span]:
+        found: list[Span] = []
+        for line, value in zip(lines, values, strict=True):
+            at = text.find(line)
+            start = at + line.index(value)
+            found.append(
+                SecretSpan(
+                    at, at + len(line), GENERIC_PASSWORD_TYPE, "secret", start, start + len(value)
+                )
+            )
+        return found
+
+    scanner.spans.side_effect = spans
+    verdict = inspect(chat("\n".join(lines)), policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, TOO_MANY)

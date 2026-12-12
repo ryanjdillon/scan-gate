@@ -69,14 +69,20 @@ The value never leaves the network:
 - When the value is shorter than 8 characters, the gate refuses the request
   (`secret:short`). A short value also matches common words and numbers.
 - The gate redacts only message text. After redaction, it looks for the
-  value in every string of the body, and in the serialized body. It looks for
+  value in every string of the body, and in the serialized body. It also
+  looks in each of these texts URL-decoded and HTML-unescaped. It looks for
   the value as written, in other case and Unicode normalization, JSON-escaped,
-  URL-encoded, in hex, and in base64 (also inside a larger blob, such as
-  `user:password`). When it finds a copy, it refuses the request
+  in hex, and in base64 (also inside a larger blob, such as `user:password`,
+  and across line breaks). When it finds a copy, it refuses the request
   (`secret:residual`). Examples are a copy in Responses `instructions` or in a
   tool description.
+- When a body has more than 32 distinct redact-only values, the gate refuses
+  it (`secret:too_many`). Each value costs one search of the body.
 - The gate does not find a value split into parts or hidden on purpose. It
-  stops accidental copies, for example a password from a web page.
+  stops accidental copies, for example a password from a web page. It also
+  does not find base64 of another text encoding (UTF-16, Latin-1) or of a
+  changed value, base64 nested twice, base32, other hex formats such as
+  `\x41` or `41:42`, shell quoting, or a reversed or rotated value.
 
 The gate accepts only the reviewed types in `REDACT_ONLY_ALLOWED`
 (`src/scan_gate/config.py`), today only `secret:betterleaks:generic-password`.

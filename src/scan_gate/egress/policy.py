@@ -43,6 +43,7 @@ Only detection *types and counts* are logged, never a matched value or a body.
 from __future__ import annotations
 
 import base64
+import html
 import json
 import logging
 import unicodedata
@@ -50,7 +51,7 @@ from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import unquote
 
 from corpus_detect import Span, redact
 
@@ -74,10 +75,18 @@ MIN_REDACT_LEN = 8
 #: The count key for a redact-only value that is still in the body after
 #: redaction. Only message text is redacted, so a copy can stay in another
 #: field (Responses ``instructions``, tool descriptions, a message ``name``)
-#: or in a changed form: other case, other Unicode normalization, JSON-escaped,
-#: URL-encoded, hex or base64. It always refuses. A value split into parts is not found; the
-#: gate stops accidental copies, not a sender who hides a value on purpose.
+#: or in a changed form; see :func:`residual_values`. It always refuses. A
+#: value split into parts or hidden on purpose is not found: the gate stops
+#: accidental copies, not a sender who hides a value.
 RESIDUAL = "secret:residual"
+
+#: The count key for a body with more than :data:`MAX_REDACT_VALUES` distinct
+#: redact-only values. The residual check costs one pass over the body for
+#: each value, so a body with many values always refuses.
+TOO_MANY = "secret:too_many"
+
+#: The most distinct redact-only values that one body may carry.
+MAX_REDACT_VALUES = 32
 
 
 def _names(csv: str) -> frozenset[str]:
@@ -293,15 +302,34 @@ def _base64_forms(raw: bytes) -> set[str]:
 def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
     """Whether a copy of any of ``values`` is still in the parsed body ``data``.
 
-    Looks in every string and in the serialized body (numbers and keys too),
-    for each value as written, JSON-escaped (with and without ASCII escapes),
-    URL-encoded and in hex, each of those in :func:`_fold` form, and its
-    standard and URL-safe base64 at every alignment (:func:`_base64_forms`).
+    The texts searched are every string and the serialized body (numbers and
+    keys too). Each text is also searched URL-decoded and HTML-unescaped (in
+    both orders), and all are compared in :func:`_fold` form. In them, the
+    check looks for the value as written, JSON-escaped (with and without ASCII
+    escapes), and in hex. It also looks for the value's standard and URL-safe
+    base64 at every alignment (:func:`_base64_forms`) in each text with its
+    white space removed, so a wrapped blob is found.
+
+    Not found: base64 of another text encoding (UTF-16, Latin-1) or of a
+    changed value, base64 nested twice, base32, other hex formats, shell
+    quoting, and a reversed or rotated value.
     """
     if not values:
         return False
     plain = [*_strings(data), json.dumps(data, ensure_ascii=False), json.dumps(data)]
-    folded = [_fold(text) for text in plain]
+    decoded = {
+        form
+        for text in plain
+        for form in (
+            text,
+            unquote(text),
+            html.unescape(text),
+            html.unescape(unquote(text)),
+            unquote(html.unescape(text)),
+        )
+    }
+    folded = [_fold(text) for text in decoded]
+    unwrapped = ["".join(text.split()) for text in plain]
     for value in values:
         raw = value.encode()
         encoded = _base64_forms(raw)
@@ -311,12 +339,10 @@ def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
                 value,
                 json.dumps(value)[1:-1],
                 json.dumps(value, ensure_ascii=False)[1:-1],
-                quote(value, safe=""),
-                quote_plus(value, safe=""),
                 raw.hex(),
             )
         }
-        if any(form in text for text in plain for form in encoded):
+        if any(form in text for text in unwrapped for form in encoded):
             return True
         if any(form in text for text in folded for form in changed):
             return True
@@ -338,6 +364,8 @@ def scan_body(
     (an older sidecar, or a value decoded from an encoding) or holds white space
     counts as :data:`UNLOCATED`, and one whose value is shorter than
     :data:`MIN_REDACT_LEN` counts as :data:`SHORT`, for the caller to refuse.
+    More than :data:`MAX_REDACT_VALUES` distinct values count as
+    :data:`TOO_MANY`; the values are then not returned.
 
     The texts are joined with :data:`SEPARATOR` and scanned once, and each span
     is mapped back to offsets in the texts it covers. A span reaching across a
@@ -376,6 +404,9 @@ def scan_body(
             if lo < hi:
                 per_text[i].append(Span(lo, hi, span.entity_type, span.category))
             i += 1
+    if len(values) > MAX_REDACT_VALUES:
+        refused[TOO_MANY] = 1
+        values = {}
     for spans, copies in zip(per_text, _every_copy(texts, values), strict=True):
         spans.extend(copies)
     return per_text, frozenset(values), refused
@@ -486,7 +517,7 @@ def inspect(
             "request text is too large to scan for secrets",
             "too_large_to_scan",
         )
-    blocked = {t for t in counts if t in (UNLOCATED, SHORT, RESIDUAL) or policy.blocks(t)}
+    blocked = {t for t in counts if t in (UNLOCATED, SHORT, RESIDUAL, TOO_MANY) or policy.blocks(t)}
     if blocked:
         log.warning("egress: refusing request body; types=%s", sorted(blocked))
         return refusal(
