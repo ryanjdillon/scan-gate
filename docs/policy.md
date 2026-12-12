@@ -94,8 +94,8 @@ span type those leave out: when both detectors find the same token, it is
 masked under corpus-detect's type (`github_token`) but still counted under the
 Betterleaks one, so the block holds. A type in `REDACT_ONLY_TYPES` is the
 exception: every copy of its captured value is masked and the request goes
-on, unless another finding in the same request is blocked or the value is
-unknown. See [block types](configuration.md#block-types)
+on, unless another finding in the same request is blocked, or the value is
+unknown, short, or still in the body after redaction. See [block types](configuration.md#block-types)
 and [redact-only types](configuration.md#redact-only-types).
 
 **Fail closed.** Anything short of a well-formed 200 from the sidecar is an

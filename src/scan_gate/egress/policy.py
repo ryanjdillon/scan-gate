@@ -26,9 +26,12 @@ The policy, in order:
    ``redact_only_types``: such a finding stays redacted and the request goes on.
    The sidecar often reports a redact-only rule over its context
    (``password: "value"``), so the captured value itself is masked wherever
-   it appears in the body. When the sidecar cannot give that value, the
-   request is refused (:data:`UNLOCATED`). A body whose text is over the sidecar's
-   size limit is refused (413, ``too_large_to_scan``) without being sent.
+   it appears in the message text. The request is refused instead when the
+   sidecar cannot give that value (:data:`UNLOCATED`), when the value is
+   shorter than :data:`MIN_REDACT_LEN` (:data:`SHORT`), or when a copy of it
+   is still in the body after redaction (:data:`RESIDUAL`). A body whose text
+   is over the sidecar's size limit is refused (413, ``too_large_to_scan``)
+   without being sent.
 
 An exception raised while inspecting is not a step of the policy: the adapter
 always refuses it, whatever ``pass_unparseable`` says. Any sidecar failure is
@@ -39,8 +42,10 @@ Only detection *types and counts* are logged, never a matched value or a body.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import unicodedata
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any
@@ -55,6 +60,22 @@ log = logging.getLogger(__name__)
 #: The count key for a redact-only finding whose secret value the sidecar
 #: could not give. Its other copies could not be masked, so it always refuses.
 UNLOCATED = "secret:unlocated"
+
+#: The count key for a redact-only value shorter than :data:`MIN_REDACT_LEN`.
+#: A short value also matches common words and numbers, so masking it corrupts
+#: text, and its changed forms are easy to miss. It always refuses.
+SHORT = "secret:short"
+
+#: The shortest redact-only value that is masked instead of refused.
+MIN_REDACT_LEN = 8
+
+#: The count key for a redact-only value that is still in the body after
+#: redaction. Only message text is redacted, so a copy can stay in another
+#: field (Responses ``instructions``, tool descriptions, a message ``name``)
+#: or in a changed form: other case, other Unicode normalization, JSON-escaped
+#: or base64. It always refuses. A value split into parts is not found; the
+#: gate stops accidental copies, not a sender who hides a value on purpose.
+RESIDUAL = "secret:residual"
 
 
 def _names(csv: str) -> frozenset[str]:
@@ -226,19 +247,69 @@ def _every_copy(texts: list[str], values: dict[str, str]) -> list[list[Span]]:
     return per_text
 
 
+def _fold(text: str) -> str:
+    """``text`` in one Unicode normalization and case, to compare changed copies."""
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _strings(obj: Any) -> list[str]:
+    """Every string in a parsed JSON value, dict keys included."""
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        return [s for k, v in obj.items() for s in (k, *_strings(v))]
+    if isinstance(obj, list):
+        return [s for v in obj for s in _strings(v)]
+    return []
+
+
+def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
+    """Whether a copy of any of ``values`` is still in the parsed body ``data``.
+
+    Looks in every string and in the serialized body (numbers and keys too),
+    for each value as written, JSON-escaped (with and without ASCII escapes),
+    each of those in :func:`_fold` form, and its standard and URL-safe base64.
+    """
+    if not values:
+        return False
+    plain = [*_strings(data), json.dumps(data, ensure_ascii=False), json.dumps(data)]
+    folded = [_fold(text) for text in plain]
+    for value in values:
+        raw = value.encode()
+        encoded = {
+            base64.b64encode(raw).decode().rstrip("="),
+            base64.urlsafe_b64encode(raw).decode().rstrip("="),
+        }
+        changed = {
+            _fold(form)
+            for form in (
+                value,
+                json.dumps(value)[1:-1],
+                json.dumps(value, ensure_ascii=False)[1:-1],
+            )
+        }
+        if any(form in text for text in plain for form in encoded):
+            return True
+        if any(form in text for text in folded for form in changed):
+            return True
+    return False
+
+
 def scan_body(
     scanner: SecretScanner | None,
     texts: list[str],
     redact_only_types: frozenset[str] = frozenset(),
-) -> tuple[list[list[Span]], set[str]]:
-    """The scanner's secret spans for each of ``texts``, from one scanner call,
-    and the redact-only types whose secret value could not be placed.
+) -> tuple[list[list[Span]], frozenset[str], dict[str, int]]:
+    """The scanner's secret spans for each of ``texts``, from one scanner call;
+    the captured redact-only values; and the refusal counts for redact-only
+    findings that cannot be masked.
 
     A finding of a type in ``redact_only_types`` also masks every copy of its
     captured value in every text, since only the span the rule matched is
     reported and the request is not refused. A finding whose value is unknown
-    (an older sidecar, or a value decoded from an encoding) adds its type to
-    the returned set, for the caller to refuse.
+    (an older sidecar, or a value decoded from an encoding) counts as
+    :data:`UNLOCATED`, and one whose value is shorter than
+    :data:`MIN_REDACT_LEN` counts as :data:`SHORT`, for the caller to refuse.
 
     The texts are joined with :data:`SEPARATOR` and scanned once, and each span
     is mapped back to offsets in the texts it covers. A span reaching across a
@@ -248,7 +319,7 @@ def scan_body(
     """
     per_text: list[list[Span]] = [[] for _ in texts]
     if scanner is None or not any(texts):
-        return per_text, set()
+        return per_text, frozenset(), {}
     starts: list[int] = []
     offset = 0
     for text in texts:
@@ -256,7 +327,7 @@ def scan_body(
         offset += len(text) + len(SEPARATOR)
     joined = SEPARATOR.join(texts)
     values: dict[str, str] = {}
-    unlocated: set[str] = set()
+    refused: dict[str, int] = {}
     for span in scanner.spans(joined):
         if span.entity_type in redact_only_types:
             value = (
@@ -264,10 +335,12 @@ def scan_body(
                 if isinstance(span, SecretSpan) and span.has_secret
                 else ""
             )
-            if value and SEPARATOR not in value:
-                values[value] = span.entity_type
+            if not value or SEPARATOR in value:
+                refused[UNLOCATED] = refused.get(UNLOCATED, 0) + 1
+            elif len(value) < MIN_REDACT_LEN:
+                refused[SHORT] = refused.get(SHORT, 0) + 1
             else:
-                unlocated.add(span.entity_type)
+                values[value] = span.entity_type
         i = bisect_right(starts, span.start) - 1
         while i < len(texts) and starts[i] < span.end:
             lo = max(span.start, starts[i]) - starts[i]
@@ -277,7 +350,7 @@ def scan_body(
             i += 1
     for spans, copies in zip(per_text, _every_copy(texts, values), strict=True):
         spans.extend(copies)
-    return per_text, unlocated
+    return per_text, frozenset(values), refused
 
 
 def redact_payload(
@@ -301,14 +374,12 @@ def redact_payload(
     Image and audio parts are left untouched. Returns a value-free
     ``{type: count}`` tally of ``RedactResult.counts`` (each matched span
     counted once), plus every sidecar span type those counts leave out, plus
-    :data:`UNLOCATED` when a ``redact_only_types`` finding's value is unknown.
+    the refusal counts of :func:`scan_body`, plus :data:`RESIDUAL` when a
+    redact-only value is still in ``data`` after redaction.
     """
     slots = _text_slots(data)
     texts = [container[key] for container, key in slots]
-    counts: dict[str, int] = {}
-    per_text, unlocated = scan_body(scanner, texts, redact_only_types)
-    if unlocated:
-        counts[UNLOCATED] = len(unlocated)
+    per_text, values, counts = scan_body(scanner, texts, redact_only_types)
     for (container, key), text, extra in zip(slots, texts, per_text, strict=True):
         result = redact(text, extra_spans=extra)
         container[key] = result.text
@@ -321,6 +392,8 @@ def redact_payload(
         for span in extra:
             if span.entity_type not in result.counts:
                 counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
+    if residual_values(data, values):
+        counts[RESIDUAL] = 1
     return counts
 
 
@@ -385,7 +458,7 @@ def inspect(
             "request text is too large to scan for secrets",
             "too_large_to_scan",
         )
-    blocked = {t for t in counts if t == UNLOCATED or policy.blocks(t)}
+    blocked = {t for t in counts if t in (UNLOCATED, SHORT, RESIDUAL) or policy.blocks(t)}
     if blocked:
         log.warning("egress: refusing request body; types=%s", sorted(blocked))
         return refusal(
