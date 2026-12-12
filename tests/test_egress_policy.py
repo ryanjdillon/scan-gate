@@ -515,6 +515,88 @@ def test_block_types_override_from_env(monkeypatch, scanner):
     assert SIDECAR_ONLY.encode() not in verdict.body
 
 
+GENERIC_PASSWORD_TYPE = "secret:betterleaks:generic-password"
+# A fake config line of the kind a web page shows as an example.
+FAKE_PASSWORD_VALUE = "Hunter2-" + "Qx9Lm4Vb"
+FAKE_PASSWORD_LINE = f'admin_password = "{FAKE_PASSWORD_VALUE}"'
+
+
+def _redact_only_policy() -> EgressPolicy:
+    return EgressPolicy(redact_only_types=frozenset({GENERIC_PASSWORD_TYPE}))
+
+
+def test_a_redact_only_type_is_redacted_and_the_request_passes(scanner):
+    finds(scanner, FAKE_PASSWORD_VALUE, GENERIC_PASSWORD_TYPE)
+    verdict = inspect(
+        chat(f"the docs show {FAKE_PASSWORD_LINE}"), policy=_redact_only_policy(), scanner=scanner
+    )
+    assert verdict.action == "replace"
+    # The value never leaves: it is absent from the forwarded body, which holds
+    # the redaction marker in its place.
+    assert FAKE_PASSWORD_VALUE.encode() not in verdict.body
+    content = json.loads(verdict.body)["messages"][0]["content"]
+    assert content == f'the docs show admin_password = "[REDACTED:{GENERIC_PASSWORD_TYPE}]"'
+    assert json.loads(verdict.detail) == {GENERIC_PASSWORD_TYPE: 1}
+    assert FAKE_PASSWORD_VALUE not in verdict.detail
+
+
+def test_redact_only_types_exempt_no_other_betterleaks_rule(scanner):
+    finds(scanner, SIDECAR_ONLY, SIDECAR_TYPE)
+    verdict = inspect(chat(f"use {SIDECAR_ONLY}"), policy=_redact_only_policy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def test_a_private_key_is_still_refused_with_redact_only_types(scanner):
+    verdict = inspect(chat(FAKE_PRIVATE_KEY), policy=_redact_only_policy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def test_a_redact_only_finding_beside_a_blocked_one_is_refused(scanner):
+    def spans(text: str) -> list[Span]:
+        found = []
+        for needle, rule in (
+            (FAKE_PASSWORD_VALUE, GENERIC_PASSWORD_TYPE),
+            (SIDECAR_ONLY, SIDECAR_TYPE),
+        ):
+            at = text.find(needle)
+            if at >= 0:
+                found.append(Span(at, at + len(needle), rule, "secret"))
+        return found
+
+    scanner.spans.side_effect = spans
+    body = chat(f"{FAKE_PASSWORD_LINE} and {SIDECAR_ONLY}")
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def test_the_same_token_under_a_redact_only_and_a_blocked_rule_is_refused(scanner):
+    def spans(text: str) -> list[Span]:
+        at = text.find(SIDECAR_ONLY)
+        if at < 0:
+            return []
+        end = at + len(SIDECAR_ONLY)
+        return [
+            Span(at, end, GENERIC_PASSWORD_TYPE, "secret"),
+            Span(at, end, SIDECAR_TYPE, "secret"),
+        ]
+
+    scanner.spans.side_effect = spans
+    verdict = inspect(
+        chat(f"password = {SIDECAR_ONLY}"), policy=_redact_only_policy(), scanner=scanner
+    )
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def test_redact_only_types_come_from_settings(monkeypatch, scanner):
+    monkeypatch.setenv("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES", GENERIC_PASSWORD_TYPE)
+    loaded = EgressPolicy.from_settings(Settings())
+    assert loaded.redact_only_types == frozenset({GENERIC_PASSWORD_TYPE})
+    assert not loaded.blocks(GENERIC_PASSWORD_TYPE)
+    assert loaded.blocks(SIDECAR_TYPE) and loaded.blocks("private_key")
+    # The startup warning is about the block list only; it still sees it covered.
+    assert loaded.blocks_every("secret:betterleaks:")
+
+
 @pytest.mark.parametrize(
     "error",
     [

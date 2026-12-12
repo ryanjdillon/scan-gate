@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     # A ``*`` anywhere else, a bare ``*`` (which would block all PII too) and an
     # empty entry are refused at startup.
     scan_gate_block_types: str = "private_key,secret:betterleaks:*"
+    # Comma-separated finding types that are redacted even when a block entry
+    # matches them: low-confidence rules whose matches are often not secrets,
+    # such as ``secret:betterleaks:generic-password`` on a config example in a
+    # web page. The value is still masked, so it never leaves. Exact names only,
+    # so it can never exempt more than it names; ``private_key`` is refused.
+    scan_gate_redact_only_types: str = ""
     # Comma-separated model names passed unscanned because they are served
     # locally. Exact names only, so a typo can only make the gate scan more.
     scan_gate_skip_models: str = ""
@@ -90,6 +96,27 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"CORPUS_SCAN_GATE_BLOCK_TYPES entry {entry!r} has a '*' before its end; "
                     "'*' is only a trailing prefix match"
+                )
+        return value
+
+    @field_validator("scan_gate_redact_only_types")
+    @classmethod
+    def _redact_only_types_are_exact(cls, value: str) -> str:
+        """Refuse redact-only types that could exempt more than they name."""
+        if not value.strip():
+            return value
+        for entry in (e.strip() for e in value.split(",")):
+            if not entry:
+                raise ValueError("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES has an empty entry")
+            if "*" in entry:
+                raise ValueError(
+                    f"CORPUS_SCAN_GATE_REDACT_ONLY_TYPES entry {entry!r} has a '*'; "
+                    "only exact type names are allowed"
+                )
+            if entry == "private_key":
+                raise ValueError(
+                    "CORPUS_SCAN_GATE_REDACT_ONLY_TYPES may not list private_key: "
+                    "a private key is always refused"
                 )
         return value
 
