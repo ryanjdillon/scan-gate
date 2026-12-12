@@ -21,6 +21,7 @@ from scan_gate.config import Settings
 from scan_gate.egress.policy import (
     MAX_REDACT_VALUES,
     RESIDUAL,
+    SCAN_ONLY,
     SEPARATOR,
     SHORT,
     TOO_MANY,
@@ -691,9 +692,9 @@ def test_batch_client_over_the_limit_is_not_sent_to_the_sidecar(policy, scanner)
     scanner.spans.assert_not_called()
 
 
-def test_body_without_text_is_not_sent_to_the_sidecar(policy, scanner):
-    inspect(json.dumps({"model": "m", "input": [[1, 2]]}).encode(), policy=policy, scanner=scanner)
-    inspect(chat(""), policy=policy, scanner=scanner)
+def test_body_without_any_string_is_not_sent_to_the_sidecar(policy, scanner):
+    # Every key is text too, so only an empty object has nothing to scan.
+    inspect(b"{}", policy=policy, scanner=scanner)
     scanner.spans.assert_not_called()
 
 
@@ -715,9 +716,13 @@ def test_every_text_field_goes_out_in_one_sidecar_call(policy, scanner):
         ],
     }
     inspect(json.dumps(body).encode(), policy=policy, scanner=scanner)
-    scanner.spans.assert_called_once_with(
-        SEPARATOR.join(["be brief", "first", "second", "third", "fourth"])
-    )
+    scanner.spans.assert_called_once()
+    sent = scanner.spans.call_args.args[0]
+    # The free text comes first, then each distinct scan-only string once.
+    assert sent.startswith(SEPARATOR.join(["be brief", "first", "second", "third", "fourth"]))
+    scan_only = sent.split(SEPARATOR)[5:]
+    assert {"claude-x", "role", "assistant", "tool_use", "q"} <= set(scan_only)
+    assert len(scan_only) == len(set(scan_only))
 
 
 def test_sidecar_logging_carries_types_and_counts_only(policy, scanner, caplog):
@@ -791,12 +796,12 @@ def _refused_as(verdict, key: str) -> bool:
 @pytest.mark.parametrize(
     "extra",
     [
-        pytest.param({"instructions": f"use {FAKE_PASSWORD_VALUE}"}, id="responses-instructions"),
-        pytest.param(
-            {"tools": [{"type": "function", "function": {"description": FAKE_PASSWORD_VALUE}}]},
-            id="tool-description",
-        ),
+        pytest.param({"metadata": {"note": f"use {FAKE_PASSWORD_VALUE}"}}, id="metadata-value"),
         pytest.param({"metadata": {FAKE_PASSWORD_VALUE: 1}}, id="dict-key"),
+        pytest.param(
+            {"tools": [{"name": "f", "input_schema": {"enum": [FAKE_PASSWORD_VALUE]}}]},
+            id="tool-schema",
+        ),
     ],
 )
 def test_a_copy_in_a_field_the_gate_does_not_redact_is_refused(scanner, extra):
@@ -938,3 +943,330 @@ def test_more_distinct_redact_only_values_than_the_cap_is_refused(scanner):
     scanner.spans.side_effect = spans
     verdict = inspect(chat("\n".join(lines)), policy=_redact_only_policy(), scanner=scanner)
     assert _refused_as(verdict, TOO_MANY)
+
+
+def test_a_redact_only_copy_in_instructions_and_tool_descriptions_is_masked(scanner):
+    reports_context_once(scanner)
+    body = json.dumps(
+        {
+            "model": "DeepSeek-V4-Flash",
+            "instructions": f"use {FAKE_PASSWORD_VALUE}",
+            "input": FAKE_PASSWORD_LINE,
+            "tools": [
+                {"type": "function", "function": {"name": "f", "description": FAKE_PASSWORD_VALUE}}
+            ],
+        }
+    ).encode()
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert verdict.action == "replace"
+    assert FAKE_PASSWORD_VALUE.encode() not in verdict.body
+
+
+# --------------------------------------------------------------------------- #
+# every field: free text is redacted, every other string is scanned
+# --------------------------------------------------------------------------- #
+def _with(**fields) -> bytes:
+    return json.dumps({"model": "DeepSeek-V4-Flash", **fields}).encode()
+
+
+SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            _with(instructions=f"use {FAKE_GHP}", input="hi"), id="responses-instructions"
+        ),
+        pytest.param(
+            _with(
+                input=[
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "login",
+                        "arguments": json.dumps({"token": FAKE_GHP}),
+                    }
+                ]
+            ),
+            id="responses-function-call-arguments",
+        ),
+        pytest.param(
+            _with(
+                input=[{"type": "function_call_output", "call_id": "call_1", "output": FAKE_GHP}]
+            ),
+            id="responses-function-call-output",
+        ),
+        pytest.param(
+            _with(messages=[{"role": "user", "name": FAKE_GHP, "content": "hi"}]),
+            id="message-name",
+        ),
+        pytest.param(
+            _with(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "f",
+                            "description": f"auth with {FAKE_GHP}",
+                            "parameters": SCHEMA,
+                        },
+                    }
+                ],
+            ),
+            id="openai-tool-description",
+        ),
+        pytest.param(
+            _with(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "f",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "q": {"type": "string", "description": f"e.g. {FAKE_GHP}"}
+                                },
+                            },
+                        },
+                    }
+                ],
+            ),
+            id="openai-tool-parameters",
+        ),
+        pytest.param(
+            _with(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[{"name": "f", "description": FAKE_GHP, "input_schema": SCHEMA}],
+            ),
+            id="anthropic-tool-description",
+        ),
+        pytest.param(
+            _with(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[
+                    {
+                        "name": "f",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string", "enum": [FAKE_GHP]}},
+                        },
+                    }
+                ],
+            ),
+            id="anthropic-input-schema",
+        ),
+        pytest.param(
+            _with(messages=[{"role": "user", "content": "hi"}], metadata={FAKE_GHP: "x"}),
+            id="dict-key",
+        ),
+        pytest.param(
+            _with(messages=[{"role": "user", "content": "hi"}], future_field={"x": [FAKE_GHP]}),
+            id="unknown-field",
+        ),
+    ],
+)
+def test_a_blocked_secret_in_any_field_is_refused(scanner, body):
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+    assert FAKE_GHP.encode() not in verdict.body
+
+
+def test_free_text_in_every_known_field_is_redacted(scanner):
+    mail = "jane@example.com"
+    body = _with(
+        instructions=f"reply to {mail}",
+        input=[
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": mail}]},
+            {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "f",
+                "arguments": f'{{"to": "{mail}"}}',
+            },
+            {"type": "function_call_output", "call_id": "c1", "output": f"sent to {mail}"},
+        ],
+        tools=[
+            {"type": "function", "name": "f", "description": f"mails {mail}", "parameters": SCHEMA}
+        ],
+    )
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert verdict.action == "replace"
+    assert mail.encode() not in verdict.body
+    assert json.loads(verdict.detail) == {"email": 5}
+
+
+def test_redaction_changes_only_free_text(scanner):
+    # Ids, names, roles, types and schemas go out byte for byte; only the
+    # message text with the email in it changes.
+    original = {
+        "model": "DeepSeek-V4-Flash",
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "name": "jane_doe", "content": "mail jane@example.com"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_abc123",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_abc123", "content": "ok"},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "lookup", "description": "Find a user.", "parameters": SCHEMA},
+            }
+        ],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": SCHEMA}},
+    }
+    verdict = inspect(json.dumps(original).encode(), policy=EgressPolicy(), scanner=scanner)
+    assert verdict.action == "replace"
+    redacted = json.loads(verdict.body)
+    assert redacted["messages"][1]["content"] == "mail [REDACTED:email]"
+    redacted["messages"][1]["content"] = original["messages"][1]["content"]
+    assert redacted == original
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            _with(messages=[{"role": "user", "name": "jane@example.com", "content": "hi"}]),
+            id="message-name",
+        ),
+        pytest.param(
+            _with(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[
+                    {
+                        "name": "f",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"to": {"enum": ["jane@example.com"]}},
+                        },
+                    }
+                ],
+            ),
+            id="schema-enum",
+        ),
+        pytest.param(
+            _with(messages=[{"role": "user", "content": "hi"}], metadata={"jane@example.com": 1}),
+            id="dict-key",
+        ),
+    ],
+)
+def test_a_finding_in_a_scan_only_string_is_refused(scanner, body):
+    # Masking the email would change an identifier, an enum value or a key, so
+    # the request is refused rather than sent with the email in it.
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, SCAN_ONLY)
+    assert json.loads(verdict.detail.removeprefix("blocked ")) == {"email": 1, SCAN_ONLY: 1}
+
+
+def test_a_sidecar_finding_in_a_scan_only_string_is_refused_even_if_unblocked(scanner):
+    finds(scanner, SIDECAR_ONLY, SIDECAR_TYPE)
+    body = _with(messages=[{"role": "user", "content": "hi"}], metadata={"k": SIDECAR_ONLY})
+    verdict = inspect(body, policy=EgressPolicy(block_types=frozenset()), scanner=scanner)
+    assert _refused_as(verdict, SCAN_ONLY)
+
+
+def test_malformed_tools_are_scanned_but_not_redacted(policy, scanner):
+    assert inspect(_with(tools="x", input="hi"), policy=policy, scanner=scanner).action == "pass"
+    assert (
+        inspect(_with(tools=["x", 1], input="hi"), policy=policy, scanner=scanner).action == "pass"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# inline binary data
+# --------------------------------------------------------------------------- #
+BLOB = base64.b64encode(bytes(range(256)) * 64).decode()
+
+
+def test_inline_binary_data_is_not_sent_to_the_sidecar(policy, scanner):
+    body = _with(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is in these?"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{BLOB}"}},
+                    {"type": "input_audio", "input_audio": {"data": BLOB, "format": "wav"}},
+                    {"type": "file", "file": {"file_data": BLOB, "filename": "a.pdf"}},
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": BLOB},
+                    },
+                    {
+                        "type": "document",
+                        "source": {"type": "base64", "media_type": "application/pdf", "data": BLOB},
+                    },
+                ],
+            }
+        ],
+        input=[
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": f"data:image/jpeg;base64,{BLOB}"},
+                    {
+                        "type": "input_file",
+                        "filename": "b.pdf",
+                        "file_data": f"data:application/pdf;base64,{BLOB}",
+                    },
+                ],
+            }
+        ],
+    )
+    verdict = inspect(body, policy=policy, scanner=scanner)
+    assert verdict.action == "pass"
+    sent = scanner.spans.call_args.args[0]
+    assert BLOB[:64] not in sent and "what is in these?" in sent
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        pytest.param(
+            {"type": "image_url", "image_url": {"url": f"https://x.example/a.png?t={FAKE_GHP}"}},
+            id="http-image-url",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": f"data:image/png;base64,{FAKE_GHP}"},
+            id="data-url-not-base64",
+        ),
+        pytest.param(
+            {"type": "input_audio", "input_audio": {"data": FAKE_GHP, "format": "wav"}},
+            id="audio-not-base64",
+        ),
+        pytest.param({"type": "file", "file": {"file_data": FAKE_GHP}}, id="file-not-base64"),
+        pytest.param(
+            {
+                "type": "document",
+                "source": {"type": "text", "media_type": "text/plain", "data": FAKE_GHP},
+            },
+            id="text-document-source",
+        ),
+        pytest.param(
+            {"type": "image", "source": {"type": "base64", "data": FAKE_GHP}},
+            id="base64-source-not-base64",
+        ),
+        pytest.param({"type": "other", "data": FAKE_GHP}, id="data-under-an-unknown-parent"),
+    ],
+)
+def test_text_under_a_binary_key_is_scanned(scanner, part):
+    finds(scanner, FAKE_GHP)
+    body = _with(messages=[{"role": "user", "content": [part]}])
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)

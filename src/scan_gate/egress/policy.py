@@ -19,8 +19,13 @@ The policy, in order:
 3. A batch client (``batch_clients``) may not send a body over
    ``batch_max_bytes`` to a scanned model. Batch jobs must cap their input before
    sending; this refuses an uncapped one (413) before it reaches a provider.
-4. Every message's text is redacted, by corpus-detect together with the spans
-   the Betterleaks sidecar finds (one sidecar call per body). A finding whose
+4. Every string in the body, dict keys included, is scanned by corpus-detect
+   and the Betterleaks sidecar (one sidecar call per body), except a binary
+   payload under a known key (:func:`_is_binary`). Free text is redacted: a
+   message's content, ``system``, ``instructions``, ``input`` and ``prompt``,
+   tool-call arguments and outputs, and tool descriptions. Every other string
+   is only scanned (:data:`SCAN_ONLY`): a rewrite there could break the
+   request, so any finding in it refuses the request (403). A finding whose
    type is in ``block_types`` (an entry ending in ``*`` matches a prefix)
    refuses the request (403) instead, unless the type is in
    ``redact_only_types``: such a finding stays redacted and the request goes on.
@@ -46,6 +51,7 @@ import base64
 import html
 import json
 import logging
+import re
 import unicodedata
 from bisect import bisect_right
 from collections.abc import Iterator
@@ -53,7 +59,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote
 
-from corpus_detect import Span, redact
+from corpus_detect import Span, detect_spans, redact
 
 from ..config import Settings, get_settings
 from .secretscan import TYPE_PREFIX, SecretScanner, SecretScanTooLarge, SecretSpan
@@ -73,9 +79,8 @@ SHORT = "secret:short"
 MIN_REDACT_LEN = 8
 
 #: The count key for a redact-only value that is still in the body after
-#: redaction. Only message text is redacted, so a copy can stay in another
-#: field (Responses ``instructions``, tool descriptions, a message ``name``)
-#: or in a changed form; see :func:`residual_values`. It always refuses. A
+#: redaction. Only free text is redacted, so a copy can stay in a changed form
+#: (see :func:`residual_values`) or in a binary payload. It always refuses. A
 #: value split into parts or hidden on purpose is not found: the gate stops
 #: accidental copies, not a sender who hides a value.
 RESIDUAL = "secret:residual"
@@ -87,6 +92,12 @@ TOO_MANY = "secret:too_many"
 
 #: The most distinct redact-only values that one body may carry.
 MAX_REDACT_VALUES = 32
+
+#: The count key for a body with a finding in a scan-only string: a dict key,
+#: an id, a name, a model, a JSON schema, or a field the gate does not know.
+#: Redaction would change such a string and could break the request, so the
+#: finding cannot be masked. It always refuses.
+SCAN_ONLY = "scan_only"
 
 
 def _names(csv: str) -> frozenset[str]:
@@ -214,19 +225,34 @@ def _value_slots(obj: dict[str, Any] | list[Any], slots: list[_Slot]) -> None:
 
 def _part_slots(part: dict[str, Any], slots: list[_Slot]) -> None:
     """Collect one structured content part's text: its ``text``, nested ``content``
-    (an Anthropic ``tool_result`` carries its own string or part list), and a
-    ``tool_use`` part's ``input`` arguments."""
-    _field_slots(part, "text", slots)
-    _field_slots(part, "content", slots)
+    (an Anthropic ``tool_result`` carries its own string or part list), a
+    ``tool_use`` part's ``input`` arguments, and a Responses ``function_call``
+    item's ``arguments`` or ``function_call_output`` item's ``output``."""
+    for key in ("text", "content", "arguments", "output"):
+        _field_slots(part, key, slots)
     if isinstance(part.get("input"), dict):
         _value_slots(part["input"], slots)
 
 
+def _tool_slots(tools: Any, slots: list[_Slot]) -> None:
+    """Collect each tool's description: Anthropic ``tools[].description`` and
+    OpenAI ``tools[].function.description``. A schema is left to the scan-only
+    walk, since its strings include keywords, enum values and names."""
+    for tool in tools if isinstance(tools, list) else []:
+        if not isinstance(tool, dict):
+            continue
+        for owner in (tool, tool.get("function")):
+            if isinstance(owner, dict) and isinstance(owner.get("description"), str):
+                slots.append((owner, "description"))
+
+
 def _text_slots(data: dict[str, Any]) -> list[_Slot]:
-    """Every text field of a model request body; see :func:`redact_payload`."""
+    """Every free-text field of a model request body: the strings that
+    :func:`redact_payload` may rewrite."""
     slots: list[_Slot] = []
-    for key in ("system", "input", "prompt"):
+    for key in ("system", "instructions", "input", "prompt"):
         _field_slots(data, key, slots)
+    _tool_slots(data.get("tools"), slots)
     messages = data.get("messages")
     if isinstance(messages, list):
         for message in messages:
@@ -239,6 +265,80 @@ def _text_slots(data: dict[str, Any]) -> list[_Slot]:
                 if isinstance(function, dict):
                     _field_slots(function, "arguments", slots)
     return slots
+
+
+#: Standard base64, as OpenAI and Anthropic take inline binary data. The URL-safe
+#: alphabet is left out: ``_`` and ``-`` are common in tokens, so such a value
+#: is scanned.
+_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+
+#: A ``data:`` URL with a base64 payload; the payload starts at ``end()``.
+_DATA_URL = re.compile(r"data:[^,]*;base64,")
+
+
+def _is_base64(value: str) -> bool:
+    return len(value) % 4 == 0 and _BASE64.fullmatch(value) is not None
+
+
+def _is_data_url(value: str) -> bool:
+    header = _DATA_URL.match(value)
+    return header is not None and _is_base64(value[header.end() :])
+
+
+def _is_binary(container: dict[str, Any], key: str, parent: Any, value: str) -> bool:
+    """Whether ``container[key]`` is an inline binary payload, which is not
+    scanned. ``parent`` is the key that holds ``container``.
+
+    Base64 image, audio or file data would only fill the sidecar's size limit
+    and match high-entropy rules. Only these shapes are skipped, and only when
+    the value is in fact base64, so text under one of these keys, or binary
+    data in any other shape, is still scanned:
+
+    - OpenAI chat ``image_url.url`` and Responses ``input_image.image_url``: a
+      ``data:`` URL;
+    - ``file_data`` (OpenAI chat ``file`` parts and Responses ``input_file``):
+      a ``data:`` URL or base64;
+    - OpenAI ``input_audio.data``: base64;
+    - Anthropic ``source.data`` with ``source.type`` ``base64`` (image and
+      document parts): base64.
+    """
+    if (key == "url" and parent == "image_url") or key == "image_url":
+        return _is_data_url(value)
+    if key == "file_data":
+        return _is_data_url(value) or _is_base64(value)
+    if key == "data" and (
+        parent == "input_audio" or (parent == "source" and container.get("type") == "base64")
+    ):
+        return _is_base64(value)
+    return False
+
+
+def _scan_only_texts(data: dict[str, Any], rewritable: set[tuple[int, Any]]) -> list[str]:
+    """Every distinct string in ``data`` that is not in ``rewritable`` (as
+    ``(id(container), key)``) or binary: each dict key, and each other string
+    value, in the order first found.
+
+    A key is never rewritten: a schema's property names are listed again in its
+    ``required``, and tool input keys are argument names. A scan-only string is
+    never changed, so one copy of it is enough to find what it holds; schemas
+    repeat their keywords many times. Walks with an explicit stack, so deep
+    nesting costs no more than flat data.
+    """
+    texts: dict[str, None] = {}
+    stack: list[tuple[Any, Any]] = [(data, None)]
+    while stack:
+        obj, parent = stack.pop()
+        items = obj.items() if isinstance(obj, dict) else enumerate(obj)
+        for key, value in items:
+            if isinstance(key, str):
+                texts[key] = None
+            if isinstance(value, (dict, list)):
+                stack.append((value, key if isinstance(obj, dict) else parent))
+            elif not isinstance(value, str) or (id(obj), key) in rewritable:
+                continue
+            elif not (isinstance(obj, dict) and _is_binary(obj, key, parent, value)):
+                texts[value] = None
+    return list(texts)
 
 
 def scan_texts(scanner: SecretScanner | None, texts: list[str]) -> list[list[Span]]:
@@ -417,29 +517,39 @@ def redact_payload(
     scanner: SecretScanner | None,
     redact_only_types: frozenset[str] = frozenset(),
 ) -> dict[str, int]:
-    """Redact every text field of a model request body in place.
+    """Scan every string of a model request body, and redact its free text in place.
 
-    Covers the OpenAI and Anthropic shapes that carry user text:
+    The free text (:func:`_text_slots`) covers the OpenAI and Anthropic shapes
+    that carry user text:
 
     - chat: each message's ``content`` (a string or content parts, including an
-      Anthropic ``tool_result`` part's nested ``content``) and each assistant
+      Anthropic ``tool_result`` part's nested ``content`` and a ``tool_use``
+      part's ``input`` values) and each assistant
       ``tool_calls[].function.arguments``;
-    - Anthropic's top-level ``system`` (a string or parts);
-    - embeddings ``input`` and legacy completions ``prompt`` (a string or a list
-      of strings; token-id arrays carry no text).
+    - Anthropic's top-level ``system`` and Responses ``instructions``;
+    - embeddings, TTS and Responses ``input`` (a string, a list of strings, or
+      items, including ``function_call`` ``arguments`` and
+      ``function_call_output`` ``output``) and legacy completions ``prompt``;
+    - each tool's ``description``.
 
-    Each text is redacted by corpus-detect together with the ``scanner``'s
-    spans for it (one scanner call for the whole body; see :func:`scan_texts`).
-    Image and audio parts are left untouched. Returns a value-free
-    ``{type: count}`` tally of ``RedactResult.counts`` (each matched span
-    counted once), plus every sidecar span type those counts leave out, plus
-    the refusal counts of :func:`scan_body`, plus :data:`RESIDUAL` when a
-    redact-only value is still in ``data`` after redaction.
+    Every other string and every dict key is scan-only (:func:`_scan_only_texts`):
+    it is not changed, and any finding in it adds :data:`SCAN_ONLY`. Inline
+    binary data (:func:`_is_binary`) is not scanned.
+
+    Each free text is redacted by corpus-detect together with the ``scanner``'s
+    spans for it. The scan-only strings go in the same scanner call, after the
+    free text, and are joined into one text for corpus-detect. Returns a
+    value-free ``{type: count}`` tally of ``RedactResult.counts`` (each matched
+    span counted once), plus every sidecar span type those counts leave out,
+    plus the scan-only findings, plus the refusal counts of :func:`scan_body`,
+    plus :data:`RESIDUAL` when a redact-only value is still in ``data`` after
+    redaction.
     """
     slots = _text_slots(data)
     texts = [container[key] for container, key in slots]
-    per_text, values, counts = scan_body(scanner, texts, redact_only_types)
-    for (container, key), text, extra in zip(slots, texts, per_text, strict=True):
+    fixed = _scan_only_texts(data, {(id(container), key) for container, key in slots})
+    per_text, values, counts = scan_body(scanner, texts + fixed, redact_only_types)
+    for (container, key), text, extra in zip(slots, texts, per_text[: len(texts)], strict=True):
         result = redact(text, extra_spans=extra)
         container[key] = result.text
         for entity_type, n in result.counts.items():
@@ -451,6 +561,14 @@ def redact_payload(
         for span in extra:
             if span.entity_type not in result.counts:
                 counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
+    # Nothing here is rewritten, so one corpus-detect pass over the joined text
+    # is enough; a match that reaches across a separator only refuses more.
+    found = [span for spans in per_text[len(texts) :] for span in spans]
+    found += detect_spans(SEPARATOR.join(fixed))
+    for span in found:
+        counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
+    if found:
+        counts[SCAN_ONLY] = 1
     if residual_values(data, values):
         counts[RESIDUAL] = 1
     return counts
@@ -517,7 +635,11 @@ def inspect(
             "request text is too large to scan for secrets",
             "too_large_to_scan",
         )
-    blocked = {t for t in counts if t in (UNLOCATED, SHORT, RESIDUAL, TOO_MANY) or policy.blocks(t)}
+    blocked = {
+        t
+        for t in counts
+        if t in (UNLOCATED, SHORT, RESIDUAL, TOO_MANY, SCAN_ONLY) or policy.blocks(t)
+    }
     if blocked:
         log.warning("egress: refusing request body; types=%s", sorted(blocked))
         return refusal(

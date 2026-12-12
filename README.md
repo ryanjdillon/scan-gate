@@ -44,12 +44,22 @@ Go sidecar that runs Betterleaks' ruleset as a library and returns secret spans
 over a Unix socket in the pod. See [sidecar/secretscan](sidecar/secretscan/README.md).
 
 scan-gate needs it: run it in the same pod, sharing an `emptyDir` mounted at
-`/run/secretscan` in both containers. Every scanned body's text goes to it in
-one call, and **any sidecar failure refuses the request** (403 `scan_error`):
+`/run/secretscan` in both containers. Every string of a scanned body goes to
+it in one call, and **any sidecar failure refuses the request** (403 `scan_error`):
 unreachable, a timeout, any non-200, a malformed reply. A body whose text is
 over the sidecar's size limit is refused (413 `too_large_to_scan`) without
 being sent. A Betterleaks finding refuses the request (403) under the default
 `BLOCK_TYPES`. See [the policy](docs/policy.md#the-secret-scan-sidecar).
+
+## What is scanned
+
+The gate scans every string in the body and every dict key, so a field it does
+not know is scanned too. It redacts free text: message content, `system`,
+`instructions`, `input`, `prompt`, tool-call arguments and outputs, and tool
+descriptions. It never changes any other string (ids, names, `model`, tool
+input schemas, keys), so a finding there refuses the request (403). Inline
+base64 image, audio and file data under the known keys is not scanned. See
+[what is scanned](docs/policy.md#what-is-scanned).
 
 ## Environment
 

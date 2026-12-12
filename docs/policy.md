@@ -12,12 +12,11 @@ Only detection types and counts are logged, never a matched value or a body.
 For each body, in order: a body that is not a JSON object is refused (or passed,
 when `CORPUS_SCAN_GATE_PASS_UNPARSEABLE` is set and the body is complete; an
 incomplete one, a chunk of a larger body, is always refused with `unbuffered`); a model in `CORPUS_SCAN_GATE_SKIP_MODELS` passes unscanned; a batch client's
-oversized body gets a 413; otherwise every message's text is redacted, by
-corpus-detect together with the [secretscan sidecar](#the-secret-scan-sidecar),
-and a finding in `CORPUS_SCAN_GATE_BLOCK_TYPES` gets a 403. A body whose text
-is too large for the sidecar gets a 413 (`too_large_to_scan`). Text is read from chat message content
-(including nested tool results and tool-call arguments), Anthropic `system`,
-embeddings `input` and completions `prompt`. An error inside the policy is
+oversized body gets a 413; otherwise every string in the body is scanned by
+corpus-detect and the [secretscan sidecar](#the-secret-scan-sidecar) (see
+[What is scanned](#what-is-scanned)), free text is redacted, and a finding in
+`CORPUS_SCAN_GATE_BLOCK_TYPES` or in a scan-only string gets a 403. A body whose text
+is too large for the sidecar gets a 413 (`too_large_to_scan`). An error inside the policy is
 always refused (`scan_error`), never passed and never left to the proxy, whatever
 the settings, and so is any sidecar failure. Refusals carry an OpenAI-style JSON error.
 `SKIP_MODELS` takes exact names, not patterns, so a typo can only make the gate
@@ -28,6 +27,61 @@ off the network, and keep path-routed cloud endpoints off the skip path.
 
 The client id is the caller's `x-client-id` request header, which the
 gateway sets after authenticating the API key.
+
+## What is scanned
+
+The gate scans every string in the body, and every dict key. It does not keep
+a list of fields to scan, so a field it does not know is scanned too. Fail
+closed is the goal: a refusal of a clean request is a cost, a secret sent to a
+provider is a leak. Each string is one of three kinds.
+
+**Free text** is scanned and redacted in place:
+
+- chat `messages[].content`: a string, or the parts' `text`, an Anthropic
+  `tool_result` part's nested `content`, and the values of a `tool_use`
+  part's `input`;
+- chat `messages[].tool_calls[].function.arguments`;
+- Anthropic `system` and Responses `instructions`;
+- embeddings, TTS and Responses `input`, and completions `prompt`: a string, a
+  list of strings, or items. In Responses items this covers message
+  `content`, `function_call` `arguments` and `function_call_output` `output`;
+- `tools[].description` (Anthropic and Responses) and
+  `tools[].function.description` (OpenAI chat).
+
+**Scan-only strings** are all other strings and every dict key: `model`,
+`role`, `type`, ids, a message `name`, tool names, tool input schemas
+(`tools[].function.parameters`, `tools[].input_schema`), `response_format`,
+`metadata`, and any field the gate does not know. A rewrite of one of them can
+break the request: a JSON-schema keyword, an enum value, a property name that
+`required` lists again, or an id that a later message refers to. So the gate
+never changes them, and **any finding in one refuses the request** (403, count
+key `scan_only`), whatever its type. An email in a tool's input schema refuses
+the request, and the same email in the tool's description is redacted. Dict
+keys are scanned because they carry text too (`metadata` keys, tool argument
+names), and they are never rewritten. Each distinct scan-only string is
+scanned once, as it cannot change.
+
+**Inline binary data** is not scanned. Base64 image, audio and file data would
+only fill the sidecar's size limit and match high-entropy rules. Only these
+shapes are skipped, and only when the value is base64 in the standard alphabet:
+
+- OpenAI chat `image_url.url` and Responses `input_image.image_url`, when the
+  value is a `data:` URL with a base64 payload;
+- `file_data` (OpenAI chat `file` parts and Responses `input_file`), when the
+  value is such a `data:` URL or base64;
+- OpenAI `input_audio.data`, when the value is base64;
+- Anthropic `source.data` of image and document parts, when `source.type` is
+  `base64` and the value is base64.
+
+A value under one of these keys that is not base64 (an `https` image URL, a
+text document source) is scanned like any other string. Binary data in any
+other shape is scanned too: a large blob then gets a 413, never a pass. A
+secret hidden in base64 under one of these keys is not found.
+
+The scan-only strings go to the sidecar in the same call as the free text, so
+a body still costs one sidecar call, and the size limit counts them.
+corpus-detect scans them joined into one text. A match that reaches across two
+strings there only refuses more.
 
 ## What is redacted
 
@@ -78,7 +132,8 @@ e.g. `secret:betterleaks:auth0-client-secret_1`), checked with corpus-detect's
 `redact(text, extra_spans=…)`. Where a sidecar span overlaps a corpus-detect
 one, every character either covers is masked, and a secret wins over pii.
 
-**One call per request.** The texts of a body (every field listed above) are
+**One call per request.** The texts of a body (every string listed in
+[What is scanned](#what-is-scanned)) are
 joined with a blank line (`\n\n`) and scanned in one call; each span is then
 mapped back to offsets in the field it came from. A newline ends a token for
 every Betterleaks rule, so a secret inside one field is found as it would be
