@@ -120,13 +120,15 @@ def test_redact_only_types_default_to_none():
 @pytest.mark.parametrize(
     ("value", "reason"),
     [
-        ("secret:betterleaks:*", "only exact type names"),
-        ("*", "only exact type names"),
-        ("secret:betterleaks:generic-*", "only exact type names"),
-        ("private_key", "always refused"),
-        ("secret:betterleaks:generic-password, private_key", "always refused"),
+        ("secret:betterleaks:*", "is not allowed"),
+        ("*", "is not allowed"),
+        ("secret:betterleaks:generic-*", "is not allowed"),
+        ("secret:betterleaks:github-pat", "is not allowed"),
+        ("private_key", "is not allowed"),
+        ("email", "is not allowed"),
+        ("secret:betterleaks:generic-password, private_key", "is not allowed"),
         ("secret:betterleaks:generic-password,", "empty entry"),
-        ("a,,b", "empty entry"),
+        ("secret:betterleaks:generic-password,,secret:betterleaks:generic-password", "empty entry"),
     ],
 )
 def test_malformed_redact_only_types_refuse_to_start(monkeypatch, value, reason):
@@ -137,7 +139,7 @@ def test_malformed_redact_only_types_refuse_to_start(monkeypatch, value, reason)
 
 @pytest.mark.parametrize(
     "value",
-    ["", "secret:betterleaks:generic-password", " email , secret:betterleaks:generic-password "],
+    ["", "secret:betterleaks:generic-password", " secret:betterleaks:generic-password "],
 )
 def test_well_formed_redact_only_types_are_accepted(monkeypatch, value):
     monkeypatch.setenv("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES", value)
