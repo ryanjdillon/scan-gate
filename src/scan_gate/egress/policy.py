@@ -12,7 +12,11 @@ The policy, in order:
    passes it through (multipart audio uploads take this path); otherwise it is
    refused. A body the gateway marks as not ``complete`` (a chunk of a larger
    body) is always refused instead: a fragment of JSON is unparseable, so
-   passing it would send a streamed request out unscanned.
+   passing it would send a streamed request out unscanned. A body with a
+   non-finite number (``NaN``, ``Infinity``, or one too large for a float) is
+   always refused (``non_finite_number``). Other numbers keep their source text
+   (:class:`Number`), so a scan sees every digit and a rewritten body writes
+   them back unchanged.
 2. A request for a model in ``skip_models`` passes unscanned: it is served
    locally and never leaves the network. The list is exact names, so a typo can
    only make the gate scan more.
@@ -51,7 +55,9 @@ import base64
 import html
 import json
 import logging
+import math
 import re
+import secrets
 import unicodedata
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
@@ -307,16 +313,30 @@ def _is_blob(value: str) -> bool:
     return _is_data_url(value) or (len(value) >= MIN_BINARY_LEN and _is_base64(value))
 
 
-def _is_binary(container: dict[str, Any], key: str, holder: Any, value: str) -> bool:
+#: The keys whose list holds content parts: a message's or item's ``content``,
+#: and a Responses ``function_call_output`` item's ``output``.
+_PART_LISTS = frozenset({"content", "output"})
+
+
+#: The Anthropic content parts whose ``source`` may hold base64 data.
+_SOURCES = (("image", "source"), ("document", "source"))
+
+
+def _is_binary(
+    container: dict[str, Any], key: str, holder: Any, slot: Any, value: str, parts: set[int]
+) -> bool:
     """Whether ``container[key]`` is an inline binary payload, which is not
-    scanned. ``holder`` is the dict that holds ``container``, if any.
+    scanned. ``container`` is ``holder[slot]``, when a dict holds it, and
+    ``parts`` holds the ``id`` of each content part: a dict in a list under a
+    key in :data:`_PART_LISTS`.
 
     Base64 image, audio or file data would only fill the sidecar's size limit
-    and match high-entropy rules. Only these content-part shapes are skipped
-    (the part's ``type`` names them), and only when the value is a ``data:``
-    URL with a base64 payload or, where noted, bare base64 of at least
-    :data:`MIN_BINARY_LEN` characters. Anything else under these keys, and
-    binary data in any other shape, is still scanned:
+    and match high-entropy rules. Only these content-part shapes are skipped,
+    and only when the value is a ``data:`` URL with a base64 payload or, where
+    noted, bare base64 of at least :data:`MIN_BINARY_LEN` characters. The part
+    must be a real content part whose ``type`` names the shape, so the same
+    keys elsewhere (``metadata``) are scanned. Anything else under these keys,
+    and binary data in any other shape, is still scanned:
 
     - OpenAI chat ``image_url`` part's ``image_url.url`` and Responses
       ``input_image`` part's ``image_url``: a ``data:`` URL;
@@ -326,19 +346,79 @@ def _is_binary(container: dict[str, Any], key: str, holder: Any, value: str) -> 
     - Anthropic ``image`` and ``document`` part's ``source.data`` with
       ``source.type`` ``base64``: bare base64.
     """
-    kind = container.get("type")
-    outer = holder.get("type") if isinstance(holder, dict) else None
+    own = container.get("type") if id(container) in parts else None
+    outer = (holder.get("type"), slot) if id(holder) in parts else None
     if key == "image_url":
-        return kind == "input_image" and _is_data_url(value)
+        return own == "input_image" and _is_data_url(value)
     if key == "url":
-        return outer == "image_url" and holder.get("image_url") is container and _is_data_url(value)
+        return outer == ("image_url", "image_url") and _is_data_url(value)
     if key == "file_data":
-        return (kind == "input_file" or outer == "file") and _is_blob(value)
-    if key == "data" and outer == "input_audio" and holder.get("input_audio") is container:
+        return (own == "input_file" or outer == ("file", "file")) and _is_blob(value)
+    if key == "data" and outer == ("input_audio", "input_audio"):
         return _is_blob(value)
-    if key == "data" and kind == "base64" and outer in ("image", "document"):
+    if key == "data" and container.get("type") == "base64" and outer in _SOURCES:
         return _is_blob(value)
     return False
+
+
+class Number:
+    """A JSON number other than an integer, kept as its source text.
+
+    ``float`` would round a long number (and so hide digits a scan needs) and
+    re-serialise it in another form. :func:`dumps` writes the text back as it
+    came.
+    """
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class NonFiniteNumber(ValueError):
+    """A body holds ``NaN``, ``Infinity``, or a number too large for a float."""
+
+
+def _parse_number(text: str) -> Number:
+    if not math.isfinite(float(text)):
+        raise NonFiniteNumber(text)
+    return Number(text)
+
+
+def _parse_constant(text: str) -> Any:
+    raise NonFiniteNumber(text)
+
+
+def loads(body: bytes) -> Any:
+    """Parse ``body``, keeping each non-integer number as a :class:`Number`.
+
+    Raises :class:`NonFiniteNumber` for a number that is not finite: a
+    provider's parser may reject or change it, and :func:`dumps` cannot write
+    it as valid JSON.
+    """
+    return json.loads(body, parse_float=_parse_number, parse_constant=_parse_constant)
+
+
+def dumps(data: Any, *, ensure_ascii: bool = True) -> str:
+    """``json.dumps`` that writes each :class:`Number` as its source text.
+
+    Each number is first written as a string holding a random marker and its
+    index, and the quoted markers are then replaced. The marker is new for
+    each call, so a string in the body cannot match it.
+    """
+    numbers: list[str] = []
+    marker = secrets.token_hex(16)
+
+    def number(obj: Any) -> str:
+        if not isinstance(obj, Number):
+            raise TypeError(f"{type(obj).__name__} is not JSON serializable")
+        numbers.append(obj.text)
+        return f"{marker}:{len(numbers) - 1}"
+
+    text = json.dumps(data, ensure_ascii=ensure_ascii, default=number)
+    if not numbers:
+        return text
+    return re.sub(f'"{marker}:([0-9]+)"', lambda m: numbers[int(m[1])], text)
 
 
 def _scan_only_texts(data: dict[str, Any], rewritable: set[tuple[int, Any]]) -> list[str]:
@@ -347,28 +427,38 @@ def _scan_only_texts(data: dict[str, Any], rewritable: set[tuple[int, Any]]) -> 
     value, and the JSON text of each number, in the order first found.
 
     A key is never rewritten: a schema's property names are listed again in its
-    ``required``, and tool input keys are argument names. A number is scanned
-    because a long digit run can be a secret. A scan-only string is never
-    changed, so one copy of it is enough to find what it holds; schemas repeat
-    their keywords many times. Walks with an explicit stack, so deep nesting
-    costs no more than flat data.
+    ``required``, and tool input keys are argument names. A number is scanned,
+    as written in the body, because a long digit run can be a secret. A
+    scan-only string is never changed, so one copy of it is enough to find
+    what it holds; schemas repeat their keywords many times. Walks with an
+    explicit stack, so deep nesting costs no more than flat data.
     """
     texts: dict[str, None] = {}
-    stack: list[tuple[Any, Any]] = [(data, None)]
+    parts: set[int] = set()
+    # Each entry: a dict or list, the dict that holds it (for a list's items,
+    # the list's holder), and the key it sits under there.
+    stack: list[tuple[Any, Any, Any]] = [(data, None, None)]
     while stack:
-        obj, holder = stack.pop()
+        obj, holder, slot = stack.pop()
         is_dict = isinstance(obj, dict)
         items = obj.items() if is_dict else enumerate(obj)
         for key, value in items:
             if is_dict:
                 texts[key] = None
             if isinstance(value, (dict, list)):
-                stack.append((value, obj if is_dict else holder))
+                if is_dict:
+                    stack.append((value, obj, key))
+                else:
+                    if slot in _PART_LISTS and isinstance(value, dict):
+                        parts.add(id(value))
+                    stack.append((value, holder, slot))
+            elif isinstance(value, Number):
+                texts[value.text] = None
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 texts[json.dumps(value)] = None
             elif not isinstance(value, str) or (id(obj), key) in rewritable:
                 continue
-            elif not (is_dict and _is_binary(obj, key, holder, value)):
+            elif not (is_dict and _is_binary(obj, key, holder, slot, value, parts)):
                 texts[value] = None
     return list(texts)
 
@@ -468,7 +558,7 @@ def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
     """
     if not values:
         return False
-    plain = [*_strings(data), json.dumps(data, ensure_ascii=False), json.dumps(data)]
+    plain = [*_strings(data), dumps(data, ensure_ascii=False), dumps(data)]
     decoded = {
         form
         for text in plain
@@ -661,7 +751,14 @@ def inspect(
     if not body:
         return PASS
     try:
-        data = json.loads(body)
+        data = loads(body)
+    except NonFiniteNumber:
+        # JSON a provider would parse, so it must not take the unparseable
+        # path, which PASS_UNPARSEABLE lets through unscanned.
+        log.warning("egress: refusing a body with a non-finite number")
+        return refusal(
+            403, "egress_policy", "request body has a non-finite number", "non_finite_number"
+        )
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         return _unparseable(policy, str(exc), complete=complete)
     if not isinstance(data, dict):
@@ -707,4 +804,4 @@ def inspect(
     if not counts:
         return PASS
     log.info("egress: redacted request body; findings=%s", counts)
-    return Verdict("replace", body=json.dumps(data).encode(), detail=json.dumps(counts))
+    return Verdict("replace", body=dumps(data).encode(), detail=json.dumps(counts))

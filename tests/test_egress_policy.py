@@ -27,6 +27,7 @@ from scan_gate.egress.policy import (
     TOO_MANY,
     UNLOCATED,
     EgressPolicy,
+    dumps,
     inspect,
     redact_payload,
     scan_texts,
@@ -1431,3 +1432,76 @@ def test_a_binary_shape_under_metadata_is_scanned(scanner):
     body = _with(input="hi", metadata={"image_url": f"data:image/png;base64,{AWS_KEY}"})
     verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
     assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+# A long base64 blob of text holding a token: binary in shape only.
+TOKEN_BLOB = base64.b64encode(f"notes {FAKE_GHP} ".encode() * 10).decode()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param(
+            {"input": "hi", "metadata": {"x": {"type": "input_file", "file_data": TOKEN_BLOB}}},
+            id="input-file-shape-in-metadata",
+        ),
+        pytest.param(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "file", "other": {"file_data": TOKEN_BLOB}}],
+                    }
+                ]
+            },
+            id="file-data-outside-the-file-key",
+        ),
+    ],
+)
+def test_file_data_outside_a_typed_content_part_is_scanned(scanner, fields):
+    assert len(TOKEN_BLOB) >= 256
+    finds(scanner, TOKEN_BLOB)
+    verdict = inspect(_with(**fields), policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+# --------------------------------------------------------------------------- #
+# numbers
+# --------------------------------------------------------------------------- #
+def test_a_long_float_is_scanned_with_all_its_digits(scanner):
+    digits = "123456789012345678901234.5"
+    finds(scanner, digits, SIDECAR_TYPE)
+    body = b'{"model": "m", "input": "hi", "metadata": {"n": ' + digits.encode() + b"}}"
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+@pytest.mark.parametrize("number", ["1e400", "-1e400", "NaN", "Infinity", "-Infinity"])
+def test_a_non_finite_number_is_refused(scanner, number):
+    # Refused even with PASS_UNPARSEABLE: the body is JSON a provider would read.
+    body = b'{"model": "m", "input": "hi", "temperature": ' + number.encode() + b"}"
+    verdict = inspect(body, policy=EgressPolicy(pass_unparseable=True), scanner=scanner)
+    assert (verdict.action, verdict.status, verdict.detail) == (
+        "refuse",
+        403,
+        "non_finite_number",
+    )
+    scanner.spans.assert_not_called()
+
+
+def test_numbers_keep_their_source_text_on_the_replace_path(scanner):
+    body = (
+        b'{"model": "m", "temperature": 0.70, "top_p": 1E-3, "n": 2, '
+        b'"x": [1.0, "0.70"], "input": "mail jane@example.com"}'
+    )
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert verdict.action == "replace"
+    assert verdict.body == (
+        b'{"model": "m", "temperature": 0.70, "top_p": 1E-3, "n": 2, '
+        b'"x": [1.0, "0.70"], "input": "mail [REDACTED:email]"}'
+    )
+
+
+def test_dumps_refuses_a_value_json_cannot_write():
+    with pytest.raises(TypeError):
+        dumps({"x": object()})
