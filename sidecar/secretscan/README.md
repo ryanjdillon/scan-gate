@@ -14,13 +14,20 @@ scan-gate container reaches the socket through a volume shared within the pod.
 `POST /scan` takes `{"text": "<string>"}` and returns
 
 ```json
-{"findings": [{"start": 13, "end": 53, "rule_id": "github-pat"}]}
+{"findings": [{"start": 13, "end": 53, "rule_id": "github-pat", "secret_start": 13, "secret_end": 53}]}
 ```
 
 `start` and `end` are Unicode code point offsets into `text`, half-open, so
 `text[start:end]` in Python is the match. Findings are sorted by `start`. A
 secret found behind an encoding (base64, hex, percent) spans the encoded text
 it came from.
+
+`secret_start` and `secret_end` (since v0.4.0) locate the rule's captured
+secret inside the match, in the same offsets. A rule such as
+`generic-password` matches `password: "value"` but captures only the value.
+Both are `-1` when the secret is not in the match verbatim, for example a
+secret decoded from base64. The response still never carries a matched value.
+A client written for an older sidecar ignores the two fields.
 
 | Status | When |
 |---|---|

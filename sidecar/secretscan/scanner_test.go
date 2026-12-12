@@ -69,9 +69,37 @@ func TestScanDecodedSecretSpansEncodedText(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantStart, wantEnd := codePointSpan(t, text, encoded)
-	if len(got) != 1 || got[0] != (Finding{wantStart, wantEnd, "github-pat"}) {
-		t.Fatalf("got %+v, want github-pat at [%d,%d)", got, wantStart, wantEnd)
+	// The captured secret is the decoded token, which is not in the text.
+	want := Finding{Start: wantStart, End: wantEnd, RuleID: "github-pat", SecretStart: -1, SecretEnd: -1}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
+}
+
+// A rule that matches context around its secret reports where the captured
+// value sits inside the span, so a client can mask every copy of it.
+func TestScanReportsTheCapturedSecretInsideTheSpan(t *testing.T) {
+	s := testScanner(t)
+	value := "Hunter2-" + "Qx9Lm4Vb"
+	text := "blåbær 🎉 config:\nadmin_password = \"" + value + "\"\nslutt"
+	got, err := s.Scan(context.Background(), text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart, wantEnd := codePointSpan(t, text, value)
+	for _, f := range got {
+		if f.RuleID != "generic-password" {
+			continue
+		}
+		if f.SecretStart != wantStart || f.SecretEnd != wantEnd {
+			t.Fatalf("secret at [%d,%d), want [%d,%d): %+v", f.SecretStart, f.SecretEnd, wantStart, wantEnd, f)
+		}
+		if f.Start > f.SecretStart || f.SecretEnd > f.End {
+			t.Fatalf("secret outside its span: %+v", f)
+		}
+		return
+	}
+	t.Fatalf("no generic-password finding: %+v", got)
 }
 
 func TestScanPlainProseHasNoFindings(t *testing.T) {
