@@ -851,6 +851,21 @@ def test_a_json_escaped_copy_in_tool_arguments_is_refused(scanner):
             base64.urlsafe_b64encode(FAKE_PASSWORD_VALUE.encode()).decode().rstrip("="),
             id="base64url",
         ),
+        pytest.param(
+            FAKE_PASSWORD_VALUE,
+            base64.b64encode(f"ci-bot:{FAKE_PASSWORD_VALUE}".encode()).decode(),
+            id="base64-inside-basic-auth",
+        ),
+        pytest.param(
+            "Kx7Lm2pq@W9z/+",
+            "https://ci-bot:Kx7Lm2pq%40W9z%2F%2b@git.example",
+            id="url-encoded",
+        ),
+        pytest.param(
+            FAKE_PASSWORD_VALUE,
+            FAKE_PASSWORD_VALUE.encode().hex().upper(),
+            id="hex",
+        ),
     ],
 )
 def test_a_changed_copy_is_refused(scanner, value, copy):
@@ -865,3 +880,25 @@ def test_a_short_redact_only_value_is_refused(scanner):
     line = reports_context_once(scanner, value="hunter2")
     verdict = inspect(chat(line), policy=_redact_only_policy(), scanner=scanner)
     assert _refused_as(verdict, SHORT)
+
+
+def test_a_redact_only_value_with_white_space_is_refused_as_unlocated(scanner):
+    line = reports_context_once(scanner, value="Kx7Lm2pq W9z")
+    verdict = inspect(chat(line), policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, UNLOCATED)
+
+
+def test_the_residual_check_walks_deep_nesting_without_recursion(scanner):
+    reports_context_once(scanner)
+    nested: list = [f"x {FAKE_PASSWORD_VALUE}"]
+    for _ in range(400):
+        nested = [nested]
+    body = json.dumps(
+        {
+            "model": "DeepSeek-V4-Flash",
+            "messages": [{"role": "user", "content": FAKE_PASSWORD_LINE}],
+            "metadata": nested,
+        }
+    ).encode()
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, RESIDUAL)
