@@ -7,8 +7,10 @@ tested in ``test_secretscan.py``). All secrets are fake vectors.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import unicodedata
 from unittest.mock import create_autospec
 
 import pytest
@@ -16,7 +18,9 @@ from corpus_detect import Span
 
 from scan_gate.config import Settings
 from scan_gate.egress.policy import (
+    RESIDUAL,
     SEPARATOR,
+    SHORT,
     UNLOCATED,
     EgressPolicy,
     inspect,
@@ -528,29 +532,32 @@ def _redact_only_policy() -> EgressPolicy:
 
 
 def reports_context_once(
-    scanner, *, secret: bool = True, extra: tuple[str, str] | None = None
-) -> None:
+    scanner,
+    *,
+    secret: bool = True,
+    extra: tuple[str, str] | None = None,
+    value: str = FAKE_PASSWORD_VALUE,
+) -> str:
     """Make ``scanner`` act as the real sidecar does for generic-password: one
-    finding over the first ``FAKE_PASSWORD_LINE`` only, with the captured value's
-    offsets inside it (or none, ``secret=False``), never other bare copies.
-    ``extra`` adds one plain finding of ``(needle, type)``."""
+    finding over the first ``admin_password = "<value>"`` line only, with the
+    captured value's offsets inside it (or none, ``secret=False``), never other
+    bare copies. ``extra`` adds one plain finding of ``(needle, type)``.
+    Returns the line."""
+    line = f'admin_password = "{value}"'
 
     def spans(text: str) -> list[Span]:
         found: list[Span] = []
-        at = text.find(FAKE_PASSWORD_LINE)
+        at = text.find(line)
         if at >= 0:
-            value = at + FAKE_PASSWORD_LINE.index(FAKE_PASSWORD_VALUE)
-            offsets = (value, value + len(FAKE_PASSWORD_VALUE)) if secret else (-1, -1)
-            found.append(
-                SecretSpan(
-                    at, at + len(FAKE_PASSWORD_LINE), GENERIC_PASSWORD_TYPE, "secret", *offsets
-                )
-            )
+            start = at + line.index(value)
+            offsets = (start, start + len(value)) if secret else (-1, -1)
+            found.append(SecretSpan(at, at + len(line), GENERIC_PASSWORD_TYPE, "secret", *offsets))
         if extra and (x := text.find(extra[0])) >= 0:
             found.append(SecretSpan(x, x + len(extra[0]), extra[1], "secret", x, x + len(extra[0])))
         return found
 
     scanner.spans.side_effect = spans
+    return line
 
 
 def two_messages(first: str, second: str) -> bytes:
@@ -772,3 +779,89 @@ def test_span_across_every_field_masks_each_one(scanner):
         f"[REDACTED:{GHP_TYPE}]",
     ]
     assert counts == {GHP_TYPE: 3}
+
+
+def _refused_as(verdict, key: str) -> bool:
+    return (verdict.action, verdict.status) == ("refuse", 403) and key in verdict.detail
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"instructions": f"use {FAKE_PASSWORD_VALUE}"}, id="responses-instructions"),
+        pytest.param(
+            {"tools": [{"type": "function", "function": {"description": FAKE_PASSWORD_VALUE}}]},
+            id="tool-description",
+        ),
+        pytest.param({"metadata": {FAKE_PASSWORD_VALUE: 1}}, id="dict-key"),
+    ],
+)
+def test_a_copy_in_a_field_the_gate_does_not_redact_is_refused(scanner, extra):
+    reports_context_once(scanner)
+    body = json.dumps(
+        {
+            "model": "DeepSeek-V4-Flash",
+            "messages": [{"role": "user", "content": FAKE_PASSWORD_LINE}],
+            **extra,
+        }
+    ).encode()
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, RESIDUAL)
+    assert FAKE_PASSWORD_VALUE.encode() not in verdict.body
+
+
+def test_a_json_escaped_copy_in_tool_arguments_is_refused(scanner):
+    value = "Ab\\z7Lm2Kp9q#W"
+    line = reports_context_once(scanner, value=value)
+    body = json.dumps(
+        {
+            "model": "DeepSeek-V4-Flash",
+            "messages": [
+                {"role": "user", "content": line},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "login", "arguments": json.dumps({"pw": value})}}
+                    ],
+                },
+            ],
+        }
+    ).encode()
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, RESIDUAL)
+
+
+@pytest.mark.parametrize(
+    ("value", "copy"),
+    [
+        pytest.param(FAKE_PASSWORD_VALUE, FAKE_PASSWORD_VALUE.lower(), id="lower-case"),
+        pytest.param(
+            "\u00c5lesund9#Kx7Lm",
+            unicodedata.normalize("NFD", "\u00c5lesund9#Kx7Lm"),
+            id="nfd",
+        ),
+        pytest.param(
+            FAKE_PASSWORD_VALUE,
+            base64.b64encode(FAKE_PASSWORD_VALUE.encode()).decode(),
+            id="base64",
+        ),
+        pytest.param(
+            FAKE_PASSWORD_VALUE,
+            base64.urlsafe_b64encode(FAKE_PASSWORD_VALUE.encode()).decode().rstrip("="),
+            id="base64url",
+        ),
+    ],
+)
+def test_a_changed_copy_is_refused(scanner, value, copy):
+    line = reports_context_once(scanner, value=value)
+    verdict = inspect(
+        two_messages(line, f"again {copy}"), policy=_redact_only_policy(), scanner=scanner
+    )
+    assert _refused_as(verdict, RESIDUAL)
+
+
+def test_a_short_redact_only_value_is_refused(scanner):
+    line = reports_context_once(scanner, value="hunter2")
+    verdict = inspect(chat(line), policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, SHORT)
