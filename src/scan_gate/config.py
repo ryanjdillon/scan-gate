@@ -19,6 +19,12 @@ FAIL_OPEN_DEPRECATION = (
 )
 
 
+
+#: The only finding types ``CORPUS_SCAN_GATE_REDACT_ONLY_TYPES`` may list:
+#: reviewed low-confidence rules whose matches are often not secrets. Add a type
+#: here only after review; every other secret keeps refusing the request.
+REDACT_ONLY_ALLOWED = frozenset({"secret:betterleaks:generic-password"})
+
 class Settings(BaseSettings):
     """Runtime settings loaded from ``CORPUS_``-prefixed environment variables."""
 
@@ -47,8 +53,8 @@ class Settings(BaseSettings):
     # Comma-separated finding types that are redacted even when a block entry
     # matches them: low-confidence rules whose matches are often not secrets,
     # such as ``secret:betterleaks:generic-password`` on a config example in a
-    # web page. The value is still masked, so it never leaves. Exact names only,
-    # so it can never exempt more than it names; ``private_key`` is refused.
+    # web page. The value is still masked, so it never leaves. Only the types in
+    # ``REDACT_ONLY_ALLOWED`` may be listed; anything else stops startup.
     scan_gate_redact_only_types: str = ""
     # Comma-separated model names passed unscanned because they are served
     # locally. Exact names only, so a typo can only make the gate scan more.
@@ -102,21 +108,16 @@ class Settings(BaseSettings):
     @field_validator("scan_gate_redact_only_types")
     @classmethod
     def _redact_only_types_are_exact(cls, value: str) -> str:
-        """Refuse redact-only types that could exempt more than they name."""
+        """Refuse any redact-only type outside the reviewed low-confidence list."""
         if not value.strip():
             return value
         for entry in (e.strip() for e in value.split(",")):
             if not entry:
                 raise ValueError("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES has an empty entry")
-            if "*" in entry:
+            if entry not in REDACT_ONLY_ALLOWED:
                 raise ValueError(
-                    f"CORPUS_SCAN_GATE_REDACT_ONLY_TYPES entry {entry!r} has a '*'; "
-                    "only exact type names are allowed"
-                )
-            if entry == "private_key":
-                raise ValueError(
-                    "CORPUS_SCAN_GATE_REDACT_ONLY_TYPES may not list private_key: "
-                    "a private key is always refused"
+                    f"CORPUS_SCAN_GATE_REDACT_ONLY_TYPES entry {entry!r} is not allowed; "
+                    f"it may list only {', '.join(sorted(REDACT_ONLY_ALLOWED))}"
                 )
         return value
 
