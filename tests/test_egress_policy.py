@@ -1152,32 +1152,166 @@ def test_redaction_changes_only_free_text(scanner):
                         "name": "f",
                         "input_schema": {
                             "type": "object",
-                            "properties": {"to": {"enum": ["jane@example.com"]}},
+                            "properties": {
+                                "to": {
+                                    "enum": ["jane@example.com"],
+                                    "description": "e.g. test@example.com or +47 41234567",
+                                    "examples": ["+47 41234567"],
+                                }
+                            },
                         },
                     }
                 ],
             ),
-            id="schema-enum",
+            id="schema-enum-description-examples",
         ),
         pytest.param(
             _with(messages=[{"role": "user", "content": "hi"}], metadata={"jane@example.com": 1}),
             id="dict-key",
         ),
+        pytest.param(_with(input="hi", user="jane@example.com"), id="openai-user"),
+        pytest.param(
+            _with(
+                input=[{"type": "custom_tool_call", "call_id": "c", "input": "jane@example.com"}]
+            ),
+            id="responses-custom-tool-call",
+        ),
+        pytest.param(
+            _with(prompt={"id": "p1", "variables": {"to": "jane@example.com"}}),
+            id="responses-prompt-variables",
+        ),
+        pytest.param(
+            _with(input="hi", metadata={"card": 4111111111111111, "n": 12345678901}),
+            id="numbers",
+        ),
     ],
 )
-def test_a_finding_in_a_scan_only_string_is_refused(scanner, body):
-    # Masking the email would change an identifier, an enum value or a key, so
-    # the request is refused rather than sent with the email in it.
+def test_an_unblocked_finding_in_a_scan_only_string_passes_unchanged(scanner, body):
+    # Masking the email would change an identifier, an enum value or a key, and
+    # an email is not blocked, so the request goes on as sent.
     verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert verdict.action == "pass"
+
+
+def test_a_blocked_corpus_detect_finding_in_a_scan_only_string_is_refused(scanner):
+    body = _with(input="hi", metadata={"note": "mail jane@example.com"})
+    verdict = inspect(body, policy=EgressPolicy(block_types=frozenset({"email"})), scanner=scanner)
     assert _refused_as(verdict, SCAN_ONLY)
     assert json.loads(verdict.detail.removeprefix("blocked ")) == {"email": 1, SCAN_ONLY: 1}
 
 
-def test_a_sidecar_finding_in_a_scan_only_string_is_refused_even_if_unblocked(scanner):
+def test_a_redact_only_finding_in_a_scan_only_string_is_refused(scanner):
+    # It cannot be masked in place, so it refuses although its type is not blocked.
+    reports_context_once(scanner)
+    body = _with(input="hi", metadata={"note": FAKE_PASSWORD_LINE})
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, SCAN_ONLY)
+
+
+def test_an_unblocked_sidecar_finding_in_a_scan_only_string_passes(scanner):
     finds(scanner, SIDECAR_ONLY, SIDECAR_TYPE)
     body = _with(messages=[{"role": "user", "content": "hi"}], metadata={"k": SIDECAR_ONLY})
     verdict = inspect(body, policy=EgressPolicy(block_types=frozenset()), scanner=scanner)
-    assert _refused_as(verdict, SCAN_ONLY)
+    assert verdict.action == "pass"
+
+
+def test_a_blocked_number_is_refused(scanner):
+    finds(scanner, "98765432109876543210", SIDECAR_TYPE)
+    body = _with(input="hi", metadata={"n": 98765432109876543210})
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+PHONE = EgressPolicy(block_types=frozenset({"phone"}))
+
+
+def test_corpus_detect_matches_do_not_reach_across_scan_only_strings(scanner):
+    # Joined, "tel" would be the phone word for the next string's number.
+    body = _with(input="hi", metadata={"tel": "", "x": "12345678"})
+    assert inspect(body, policy=PHONE, scanner=scanner).action == "pass"
+
+
+def test_a_finding_among_many_scan_only_strings_is_found_on_its_own(scanner):
+    # More strings than one corpus-detect group, the finding in a later group.
+    metadata = {f"k{i}": f"v{i}" for i in range(200)}
+    metadata["k150"] = "tlf 41234567"
+    verdict = inspect(_with(input="hi", metadata=metadata), policy=PHONE, scanner=scanner)
+    assert json.loads(verdict.detail.removeprefix("blocked ")) == {"phone": 1, SCAN_ONLY: 1}
+
+
+# --------------------------------------------------------------------------- #
+# replayed reasoning
+# --------------------------------------------------------------------------- #
+MAIL = "test@example.com"
+
+
+def _reasoning_bodies(text: str) -> list:
+    return [
+        pytest.param(
+            _with(messages=[{"role": "assistant", "reasoning_content": text, "content": "ok"}]),
+            id="reasoning_content",
+        ),
+        pytest.param(
+            _with(messages=[{"role": "assistant", "reasoning": text, "content": "ok"}]),
+            id="reasoning",
+        ),
+        pytest.param(
+            _with(messages=[{"role": "assistant", "refusal": text, "content": None}]),
+            id="refusal",
+        ),
+        pytest.param(
+            _with(
+                messages=[{"role": "assistant", "content": [{"type": "refusal", "refusal": text}]}]
+            ),
+            id="refusal-part",
+        ),
+        pytest.param(
+            _with(
+                input=[
+                    {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "summary": [{"type": "summary_text", "text": text}],
+                    }
+                ]
+            ),
+            id="responses-reasoning-summary",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("body", _reasoning_bodies(f"maybe ask {MAIL}"))
+def test_an_email_in_replayed_reasoning_is_redacted(scanner, body):
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert verdict.action == "replace"
+    assert MAIL.encode() not in verdict.body
+    assert json.loads(verdict.detail) == {"email": 1}
+
+
+@pytest.mark.parametrize("body", _reasoning_bodies(f"use {FAKE_GHP}"))
+def test_a_blocked_secret_in_replayed_reasoning_is_refused(scanner, body):
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def _thinking(text: str) -> bytes:
+    block = {"type": "thinking", "thinking": text, "signature": "EqQBCgIYAhIM" + "x" * 40}
+    return _with(
+        messages=[{"role": "assistant", "content": [block, {"type": "text", "text": "ok"}]}]
+    )
+
+
+def test_an_email_in_an_anthropic_thinking_block_passes_with_its_signature(scanner):
+    # The signature covers the thinking text, so the block is never rewritten.
+    body = _thinking(f"maybe ask {MAIL}")
+    assert inspect(body, policy=EgressPolicy(), scanner=scanner).action == "pass"
+
+
+def test_a_blocked_secret_in_an_anthropic_thinking_block_is_refused(scanner):
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(_thinking(f"use {FAKE_GHP}"), policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
 
 
 def test_malformed_tools_are_scanned_but_not_redacted(policy, scanner):
@@ -1191,6 +1325,8 @@ def test_malformed_tools_are_scanned_but_not_redacted(policy, scanner):
 # inline binary data
 # --------------------------------------------------------------------------- #
 BLOB = base64.b64encode(bytes(range(256)) * 64).decode()
+# A raw key made only of base64 characters.
+AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
 
 def test_inline_binary_data_is_not_sent_to_the_sidecar(policy, scanner):
@@ -1263,10 +1399,35 @@ def test_inline_binary_data_is_not_sent_to_the_sidecar(policy, scanner):
             id="base64-source-not-base64",
         ),
         pytest.param({"type": "other", "data": FAKE_GHP}, id="data-under-an-unknown-parent"),
+        pytest.param({"type": "file", "file": {"file_data": AWS_KEY}}, id="short-file-data"),
+        pytest.param({"type": "input_file", "file_data": AWS_KEY}, id="short-responses-file-data"),
+        pytest.param(
+            {"type": "input_audio", "input_audio": {"data": AWS_KEY, "format": "wav"}},
+            id="short-audio-data",
+        ),
+        pytest.param(
+            {"type": "image", "source": {"type": "base64", "data": AWS_KEY}},
+            id="short-source-data",
+        ),
+        pytest.param(
+            {"type": "text", "text": "x", "image_url": f"data:image/png;base64,{AWS_KEY}"},
+            id="image-url-outside-an-input-image-part",
+        ),
+        pytest.param(
+            {"type": "text", "image_url": {"url": f"data:image/png;base64,{AWS_KEY}"}},
+            id="image-url-url-outside-an-image-url-part",
+        ),
     ],
 )
 def test_text_under_a_binary_key_is_scanned(scanner, part):
-    finds(scanner, FAKE_GHP)
+    finds(scanner, AWS_KEY if AWS_KEY in json.dumps(part) else FAKE_GHP)
     body = _with(messages=[{"role": "user", "content": [part]}])
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def test_a_binary_shape_under_metadata_is_scanned(scanner):
+    finds(scanner, AWS_KEY)
+    body = _with(input="hi", metadata={"image_url": f"data:image/png;base64,{AWS_KEY}"})
     verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
     assert (verdict.action, verdict.status) == ("refuse", 403)

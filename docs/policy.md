@@ -15,7 +15,8 @@ incomplete one, a chunk of a larger body, is always refused with `unbuffered`); 
 oversized body gets a 413; otherwise every string in the body is scanned by
 corpus-detect and the [secretscan sidecar](#the-secret-scan-sidecar) (see
 [What is scanned](#what-is-scanned)), free text is redacted, and a finding in
-`CORPUS_SCAN_GATE_BLOCK_TYPES` or in a scan-only string gets a 403. A body whose text
+`CORPUS_SCAN_GATE_BLOCK_TYPES` gets a 403, as does a redact-only finding in a
+scan-only string. A body whose text
 is too large for the sidecar gets a 413 (`too_large_to_scan`). An error inside the policy is
 always refused (`scan_error`), never passed and never left to the proxy, whatever
 the settings, and so is any sidecar failure. Refusals carry an OpenAI-style JSON error.
@@ -30,58 +31,77 @@ gateway sets after authenticating the API key.
 
 ## What is scanned
 
-The gate scans every string in the body, and every dict key. It does not keep
-a list of fields to scan, so a field it does not know is scanned too. Fail
-closed is the goal: a refusal of a clean request is a cost, a secret sent to a
-provider is a leak. Each string is one of three kinds.
+The gate scans every string in the body, every dict key and every number. It
+does not keep a list of fields to scan, so a field it does not know is scanned
+too. Fail closed is the goal for secrets: a refusal of a clean request is a
+cost, a secret sent to a provider is a leak. Each value is one of three kinds.
 
 **Free text** is scanned and redacted in place:
 
-- chat `messages[].content`: a string, or the parts' `text`, an Anthropic
-  `tool_result` part's nested `content`, and the values of a `tool_use`
-  part's `input`;
+- chat `messages[].content`: a string, or the parts' `text`, a `refusal`
+  part's `refusal`, an Anthropic `tool_result` part's nested `content`, and
+  the values of a `tool_use` part's `input`;
 - chat `messages[].tool_calls[].function.arguments`;
+- replayed reasoning: `messages[].reasoning_content`, `messages[].reasoning`
+  (a string) and `messages[].refusal`;
 - Anthropic `system` and Responses `instructions`;
 - embeddings, TTS and Responses `input`, and completions `prompt`: a string, a
   list of strings, or items. In Responses items this covers message
-  `content`, `function_call` `arguments` and `function_call_output` `output`;
+  `content`, `function_call` `arguments`, `function_call_output` `output` and
+  a `reasoning` item's `summary[].text`;
 - `tools[].description` (Anthropic and Responses) and
   `tools[].function.description` (OpenAI chat).
 
-**Scan-only strings** are all other strings and every dict key: `model`,
-`role`, `type`, ids, a message `name`, tool names, tool input schemas
-(`tools[].function.parameters`, `tools[].input_schema`), `response_format`,
-`metadata`, and any field the gate does not know. A rewrite of one of them can
+**Scan-only strings** are all other strings, every dict key, and the JSON text
+of every number: `model`, `role`, `type`, ids, a message `name`, `user`, tool
+names, tool input schemas (`tools[].function.parameters`,
+`tools[].input_schema`), `response_format`, `metadata`, Anthropic `thinking`
+blocks, and any field the gate does not know. A rewrite of one of them can
 break the request: a JSON-schema keyword, an enum value, a property name that
-`required` lists again, or an id that a later message refers to. So the gate
-never changes them, and **any finding in one refuses the request** (403, count
-key `scan_only`), whatever its type. An email in a tool's input schema refuses
-the request, and the same email in the tool's description is redacted. Dict
-keys are scanned because they carry text too (`metadata` keys, tool argument
-names), and they are never rewritten. Each distinct scan-only string is
+`required` lists again, an id that a later message refers to, or a `thinking`
+block that its `signature` covers. So the gate never changes them. A finding in
+one refuses the request (403, count key `scan_only`) only when:
+
+- its type is in `CORPUS_SCAN_GATE_BLOCK_TYPES` (a secret, under the
+  defaults); or
+- its type is in `CORPUS_SCAN_GATE_REDACT_ONLY_TYPES`, because it cannot be
+  masked in place.
+
+A finding of any other type there (an email, a phone number, an IBAN, a
+national id) is not counted, and the request goes on with it. So an email in
+a schema example passes, and the same email in the tool's description is
+redacted. Dict keys are scanned because they carry text too (`metadata` keys,
+tool argument names), and they are never rewritten. Numbers are scanned
+because a long digit run can be a secret. Each distinct scan-only string is
 scanned once, as it cannot change.
 
 **Inline binary data** is not scanned. Base64 image, audio and file data would
 only fill the sidecar's size limit and match high-entropy rules. Only these
-shapes are skipped, and only when the value is base64 in the standard alphabet:
+content-part shapes are skipped, named by the part's `type`, and only when the
+value is a `data:` URL with a standard base64 payload or, where noted, bare
+standard base64 of at least 256 characters:
 
-- OpenAI chat `image_url.url` and Responses `input_image.image_url`, when the
-  value is a `data:` URL with a base64 payload;
-- `file_data` (OpenAI chat `file` parts and Responses `input_file`), when the
-  value is such a `data:` URL or base64;
-- OpenAI `input_audio.data`, when the value is base64;
-- Anthropic `source.data` of image and document parts, when `source.type` is
-  `base64` and the value is base64.
+- OpenAI chat `image_url` part's `image_url.url` and Responses `input_image`
+  part's `image_url`: a `data:` URL;
+- OpenAI chat `file` part's `file.file_data` and Responses `input_file` part's
+  `file_data`: also bare base64;
+- OpenAI `input_audio` part's `input_audio.data`: bare base64;
+- Anthropic `image` and `document` part's `source.data`, when `source.type` is
+  `base64`: bare base64.
 
-A value under one of these keys that is not base64 (an `https` image URL, a
-text document source) is scanned like any other string. Binary data in any
-other shape is scanned too: a large blob then gets a 413, never a pass. A
-secret hidden in base64 under one of these keys is not found.
+Any other value under these keys is scanned like any other string: an `https`
+image URL, a text document source, a short value such as a raw access key, or
+the same key outside its content part (`metadata.image_url`). Binary data in
+any other shape is scanned too: a large blob then gets a 413, never a pass. A
+secret hidden in base64 inside a skipped payload is not found.
 
 The scan-only strings go to the sidecar in the same call as the free text, so
-a body still costs one sidecar call, and the size limit counts them.
-corpus-detect scans them joined into one text. A match that reaches across two
-strings there only refuses more.
+a body still costs one sidecar call, and the size limit counts them. The
+separator ends a token for every sidecar rule. corpus-detect checks each
+scan-only string on its own, so no match reaches across two strings (a phone
+word in one key and a number in the next). For speed it first checks a group
+of 64 strings joined, and checks each string of a group on its own only when
+the group has a finding.
 
 ## What is redacted
 

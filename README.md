@@ -53,13 +53,14 @@ being sent. A Betterleaks finding refuses the request (403) under the default
 
 ## What is scanned
 
-The gate scans every string in the body and every dict key, so a field it does
-not know is scanned too. It redacts free text: message content, `system`,
-`instructions`, `input`, `prompt`, tool-call arguments and outputs, and tool
-descriptions. It never changes any other string (ids, names, `model`, tool
-input schemas, keys), so a finding there refuses the request (403). Inline
-base64 image, audio and file data under the known keys is not scanned. See
-[what is scanned](docs/policy.md#what-is-scanned).
+The gate scans every string, dict key and number in the body, so a field it
+does not know is scanned too. It redacts free text: message content, replayed
+reasoning, `system`, `instructions`, `input`, `prompt`, tool-call arguments and
+outputs, and tool descriptions. It never changes any other value (ids, names,
+`model`, tool input schemas, `thinking` blocks, keys). A blocked or redact-only
+finding there refuses the request (403); any other finding there passes.
+Inline base64 image, audio and file data in the known content parts is not
+scanned. See [what is scanned](docs/policy.md#what-is-scanned).
 
 ## Environment
 
