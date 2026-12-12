@@ -13,6 +13,7 @@ image changes only its image and command.
 | `CORPUS_SCAN_GATE_PASS_UNPARSEABLE` | pass a body that is not a JSON object (e.g. multipart audio) through unscanned; the default `false` refuses it with a 403 (`unredactable`). Governs only that case: see [failures](#failures) |
 | `CORPUS_SCAN_GATE_FAIL_OPEN` | **deprecated** alias of `CORPUS_SCAN_GATE_PASS_UNPARSEABLE`, removed in a later release; see [the alias](#the-deprecated-fail_open-alias) |
 | `CORPUS_SCAN_GATE_BLOCK_TYPES` | comma-separated finding types refused with a 403 instead of redacted; an entry ending in `*` matches every type with that prefix (default `private_key,secret:betterleaks:*`). See [block types](#block-types) |
+| `CORPUS_SCAN_GATE_REDACT_ONLY_TYPES` | comma-separated finding types redacted even when a block type matches them; exact names only, `private_key` refused (default none). See [redact-only types](#redact-only-types) |
 | `CORPUS_SCAN_GATE_SKIP_MODELS` | comma-separated model names passed unscanned because they are served locally (default none) |
 | `CORPUS_SCAN_GATE_BATCH_CLIENTS` | comma-separated client ids of batch jobs (default none) |
 | `CORPUS_SCAN_GATE_BATCH_MAX_BYTES` | largest body a batch client may send to a scanned model; larger gets a 413 (default `65536`) |
@@ -47,6 +48,21 @@ and on an empty entry (`a,,b` or a trailing comma). An empty value blocks
 nothing.
 Blocking is decided per matched span, so a secret masked under a corpus-detect
 type because both detectors found it still counts under its Betterleaks type.
+
+## Redact-only types
+
+`CORPUS_SCAN_GATE_REDACT_ONLY_TYPES` lists finding types that the gate
+redacts and does not refuse, even when a `BLOCK_TYPES` entry matches them.
+Use it for a low-confidence rule whose matches are often not secrets. An
+example is `secret:betterleaks:generic-password`, which matches a config
+example such as `password = "..."` in a web page. A refusal of such a request
+also stops every later turn of an agent, because its session keeps the text.
+The matched value is still masked, so it never leaves the network.
+
+Entries are exact type names. The gate refuses to start on a `*`, an empty
+entry, or `private_key`, so the list can never exempt more than it names. A
+request with a redact-only finding and any blocked finding is still refused.
+The startup warning about `secret:betterleaks:*` reads only `BLOCK_TYPES`.
 
 ## The secretscan sidecar
 
