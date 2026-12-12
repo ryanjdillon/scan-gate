@@ -23,7 +23,11 @@ The policy, in order:
    the Betterleaks sidecar finds (one sidecar call per body). A finding whose
    type is in ``block_types`` (an entry ending in ``*`` matches a prefix)
    refuses the request (403) instead, unless the type is in
-   ``redact_only_types``: such a finding stays redacted and the request goes on. A body whose text is over the sidecar's
+   ``redact_only_types``: such a finding stays redacted and the request goes on.
+   The sidecar often reports a redact-only rule over its context
+   (``password: "value"``), so the captured value itself is masked wherever
+   it appears in the body. When the sidecar cannot give that value, the
+   request is refused (:data:`UNLOCATED`). A body whose text is over the sidecar's
    size limit is refused (413, ``too_large_to_scan``) without being sent.
 
 An exception raised while inspecting is not a step of the policy: the adapter
@@ -44,9 +48,13 @@ from typing import Any
 from corpus_detect import Span, redact
 
 from ..config import Settings, get_settings
-from .secretscan import TYPE_PREFIX, SecretScanner, SecretScanTooLarge
+from .secretscan import TYPE_PREFIX, SecretScanner, SecretScanTooLarge, SecretSpan
 
 log = logging.getLogger(__name__)
+
+#: The count key for a redact-only finding whose secret value the sidecar
+#: could not give. Its other copies could not be masked, so it always refuses.
+UNLOCATED = "secret:unlocated"
 
 
 def _names(csv: str) -> frozenset[str]:
@@ -202,7 +210,35 @@ def _text_slots(data: dict[str, Any]) -> list[_Slot]:
 
 
 def scan_texts(scanner: SecretScanner | None, texts: list[str]) -> list[list[Span]]:
-    """The scanner's secret spans for each of ``texts``, from one scanner call.
+    """The scanner's secret spans for each of ``texts``; see :func:`scan_body`."""
+    return scan_body(scanner, texts)[0]
+
+
+def _every_copy(texts: list[str], values: dict[str, str]) -> list[list[Span]]:
+    """A span over every occurrence of each value (``{value: type}``) in each text."""
+    per_text: list[list[Span]] = [[] for _ in texts]
+    for value, entity_type in values.items():
+        for i, text in enumerate(texts):
+            at = text.find(value)
+            while at >= 0:
+                per_text[i].append(Span(at, at + len(value), entity_type, "secret"))
+                at = text.find(value, at + len(value))
+    return per_text
+
+
+def scan_body(
+    scanner: SecretScanner | None,
+    texts: list[str],
+    redact_only_types: frozenset[str] = frozenset(),
+) -> tuple[list[list[Span]], set[str]]:
+    """The scanner's secret spans for each of ``texts``, from one scanner call,
+    and the redact-only types whose secret value could not be placed.
+
+    A finding of a type in ``redact_only_types`` also masks every copy of its
+    captured value in every text, since only the span the rule matched is
+    reported and the request is not refused. A finding whose value is unknown
+    (an older sidecar, or a value decoded from an encoding) adds its type to
+    the returned set, for the caller to refuse.
 
     The texts are joined with :data:`SEPARATOR` and scanned once, and each span
     is mapped back to offsets in the texts it covers. A span reaching across a
@@ -212,13 +248,26 @@ def scan_texts(scanner: SecretScanner | None, texts: list[str]) -> list[list[Spa
     """
     per_text: list[list[Span]] = [[] for _ in texts]
     if scanner is None or not any(texts):
-        return per_text
+        return per_text, set()
     starts: list[int] = []
     offset = 0
     for text in texts:
         starts.append(offset)
         offset += len(text) + len(SEPARATOR)
-    for span in scanner.spans(SEPARATOR.join(texts)):
+    joined = SEPARATOR.join(texts)
+    values: dict[str, str] = {}
+    unlocated: set[str] = set()
+    for span in scanner.spans(joined):
+        if span.entity_type in redact_only_types:
+            value = (
+                joined[span.secret_start : span.secret_end]
+                if isinstance(span, SecretSpan) and span.has_secret
+                else ""
+            )
+            if value and SEPARATOR not in value:
+                values[value] = span.entity_type
+            else:
+                unlocated.add(span.entity_type)
         i = bisect_right(starts, span.start) - 1
         while i < len(texts) and starts[i] < span.end:
             lo = max(span.start, starts[i]) - starts[i]
@@ -226,10 +275,16 @@ def scan_texts(scanner: SecretScanner | None, texts: list[str]) -> list[list[Spa
             if lo < hi:
                 per_text[i].append(Span(lo, hi, span.entity_type, span.category))
             i += 1
-    return per_text
+    for spans, copies in zip(per_text, _every_copy(texts, values), strict=True):
+        spans.extend(copies)
+    return per_text, unlocated
 
 
-def redact_payload(data: dict[str, Any], scanner: SecretScanner | None) -> dict[str, int]:
+def redact_payload(
+    data: dict[str, Any],
+    scanner: SecretScanner | None,
+    redact_only_types: frozenset[str] = frozenset(),
+) -> dict[str, int]:
     """Redact every text field of a model request body in place.
 
     Covers the OpenAI and Anthropic shapes that carry user text:
@@ -245,12 +300,16 @@ def redact_payload(data: dict[str, Any], scanner: SecretScanner | None) -> dict[
     spans for it (one scanner call for the whole body; see :func:`scan_texts`).
     Image and audio parts are left untouched. Returns a value-free
     ``{type: count}`` tally of ``RedactResult.counts`` (each matched span
-    counted once), plus every sidecar span type those counts leave out.
+    counted once), plus every sidecar span type those counts leave out, plus
+    :data:`UNLOCATED` when a ``redact_only_types`` finding's value is unknown.
     """
     slots = _text_slots(data)
     texts = [container[key] for container, key in slots]
     counts: dict[str, int] = {}
-    for (container, key), text, extra in zip(slots, texts, scan_texts(scanner, texts), strict=True):
+    per_text, unlocated = scan_body(scanner, texts, redact_only_types)
+    if unlocated:
+        counts[UNLOCATED] = len(unlocated)
+    for (container, key), text, extra in zip(slots, texts, per_text, strict=True):
         result = redact(text, extra_spans=extra)
         container[key] = result.text
         for entity_type, n in result.counts.items():
@@ -317,7 +376,7 @@ def inspect(
         )
 
     try:
-        counts = redact_payload(data, scanner)
+        counts = redact_payload(data, scanner, policy.redact_only_types)
     except SecretScanTooLarge:
         log.warning("egress: refusing a body whose text is too large to scan")
         return refusal(
@@ -326,7 +385,7 @@ def inspect(
             "request text is too large to scan for secrets",
             "too_large_to_scan",
         )
-    blocked = {t for t in counts if policy.blocks(t)}
+    blocked = {t for t in counts if t == UNLOCATED or policy.blocks(t)}
     if blocked:
         log.warning("egress: refusing request body; types=%s", sorted(blocked))
         return refusal(
