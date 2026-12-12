@@ -92,7 +92,8 @@ warning about `secret:betterleaks:*` reads only `BLOCK_TYPES`.
 
 ## The secretscan sidecar
 
-The gate sends the text of every scanned body to the
+The gate sends every string of a scanned body (see
+[what is scanned](policy.md#what-is-scanned)) to the
 [secretscan sidecar](../sidecar/secretscan/README.md) (`POST /scan` over its Unix
 socket) in **one call per request**, and merges the secrets it finds into
 corpus-detect's redaction. It fails closed:
@@ -106,9 +107,10 @@ corpus-detect's redaction. It fails closed:
   `CORPUS_SCAN_GATE_SECRETSCAN_MAX_BYTES` is refused with a 413
   `request_too_large` and the reason `too_large_to_scan` before anything is
   sent: never skipped. Keep this equal to the sidecar's `SECRETSCAN_MAX_BYTES`
-  (8 MiB); image and audio parts are not text and do not count;
+  (8 MiB). The strings of tool schemas and other structure count too; inline
+  base64 image, audio and file data do not;
 - bodies that are not scanned (a model in `SKIP_MODELS`, an unparseable body,
-  a batch client's oversized body, a body with no text) are not sent.
+  a batch client's oversized body, an empty JSON object) are not sent.
 
 **Timeout budget.** The sidecar answers 504 at its own deadline
 (`SECRETSCAN_TIMEOUT`, 2 s by default), counting time queued for a scan slot. A
