@@ -9,6 +9,9 @@ The sidecar answers with code point offsets (Python ``str`` indices) and
 Betterleaks' raw rule ids. A rule id becomes the span type
 ``secret:betterleaks:<id>`` with ``.`` replaced by ``_``, to fit corpus-detect's
 type charset; every span is checked with :func:`corpus_detect.validate_spans`.
+Each span is a :class:`SecretSpan`: it also carries where the rule's captured
+secret sits inside it (``secret_start``/``secret_end``), or ``-1`` when the
+sidecar could not place it verbatim or is older and does not report it.
 
 Anything short of a well-formed 200 raises :class:`SecretScanError`: the text
 was not fully scanned, so it must not be treated as clean. A text whose request
@@ -24,6 +27,7 @@ import json
 import logging
 import socket
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from corpus_detect import Span, validate_spans
@@ -133,13 +137,45 @@ def span_type(rule_id: str) -> str:
     return TYPE_PREFIX + rule_id.replace(".", "_")
 
 
+@dataclass(frozen=True)
+class SecretSpan(Span):
+    """A sidecar finding: its span, plus where the captured secret sits in it.
+
+    ``secret_start``/``secret_end`` are offsets into the same text, inside
+    ``start``/``end``, or both ``-1`` when the secret is not known.
+    """
+
+    secret_start: int = -1
+    secret_end: int = -1
+
+    @property
+    def has_secret(self) -> bool:
+        """Whether the captured secret's offsets are known."""
+        return self.secret_start >= 0
+
+
+def _secret_offsets(finding: dict[str, Any]) -> tuple[int, int]:
+    """The finding's secret offsets, ``(-1, -1)`` when absent (an older sidecar)."""
+    start, end = finding.get("secret_start", -1), finding.get("secret_end", -1)
+    if type(start) is not int or type(end) is not int:
+        raise TypeError
+    if start == -1 and end == -1:
+        return start, end
+    if not finding["start"] <= start < end <= finding["end"]:
+        raise ValueError
+    return start, end
+
+
 def _parse(payload: bytes, text_length: int) -> list[Span]:
     """Turn a 200 response body into validated spans, or raise :class:`SecretScanMalformed`."""
     try:
         findings: Any = json.loads(payload)["findings"]
         if not isinstance(findings, list):
             raise TypeError
-        spans = [Span(f["start"], f["end"], span_type(f["rule_id"]), "secret") for f in findings]
+        spans: list[Span] = [
+            SecretSpan(f["start"], f["end"], span_type(f["rule_id"]), "secret", *_secret_offsets(f))
+            for f in findings
+        ]
         validate_spans(spans, text_length, name="findings")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         # Chaining is suppressed: a JSON decode error holds the whole response.

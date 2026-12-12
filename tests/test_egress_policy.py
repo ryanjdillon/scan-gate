@@ -17,6 +17,7 @@ from corpus_detect import Span
 from scan_gate.config import Settings
 from scan_gate.egress.policy import (
     SEPARATOR,
+    UNLOCATED,
     EgressPolicy,
     inspect,
     redact_payload,
@@ -31,6 +32,7 @@ from scan_gate.egress.secretscan import (
     SecretScanTimeout,
     SecretScanTooLarge,
     SecretScanUnavailable,
+    SecretSpan,
 )
 
 FAKE_PRIVATE_KEY = (
@@ -525,19 +527,81 @@ def _redact_only_policy() -> EgressPolicy:
     return EgressPolicy(redact_only_types=frozenset({GENERIC_PASSWORD_TYPE}))
 
 
-def test_a_redact_only_type_is_redacted_and_the_request_passes(scanner):
-    finds(scanner, FAKE_PASSWORD_VALUE, GENERIC_PASSWORD_TYPE)
-    verdict = inspect(
-        chat(f"the docs show {FAKE_PASSWORD_LINE}"), policy=_redact_only_policy(), scanner=scanner
+def reports_context_once(
+    scanner, *, secret: bool = True, extra: tuple[str, str] | None = None
+) -> None:
+    """Make ``scanner`` act as the real sidecar does for generic-password: one
+    finding over the first ``FAKE_PASSWORD_LINE`` only, with the captured value's
+    offsets inside it (or none, ``secret=False``), never other bare copies.
+    ``extra`` adds one plain finding of ``(needle, type)``."""
+
+    def spans(text: str) -> list[Span]:
+        found: list[Span] = []
+        at = text.find(FAKE_PASSWORD_LINE)
+        if at >= 0:
+            value = at + FAKE_PASSWORD_LINE.index(FAKE_PASSWORD_VALUE)
+            offsets = (value, value + len(FAKE_PASSWORD_VALUE)) if secret else (-1, -1)
+            found.append(
+                SecretSpan(
+                    at, at + len(FAKE_PASSWORD_LINE), GENERIC_PASSWORD_TYPE, "secret", *offsets
+                )
+            )
+        if extra and (x := text.find(extra[0])) >= 0:
+            found.append(SecretSpan(x, x + len(extra[0]), extra[1], "secret", x, x + len(extra[0])))
+        return found
+
+    scanner.spans.side_effect = spans
+
+
+def two_messages(first: str, second: str) -> bytes:
+    return json.dumps(
+        {
+            "model": "DeepSeek-V4-Flash",
+            "messages": [
+                {"role": "user", "content": first},
+                {"role": "assistant", "content": second},
+            ],
+        }
+    ).encode()
+
+
+def test_a_redact_only_value_is_masked_everywhere_and_the_request_passes(scanner):
+    reports_context_once(scanner)
+    body = two_messages(
+        f"the docs show {FAKE_PASSWORD_LINE}",
+        f"so log in with {FAKE_PASSWORD_VALUE}, then type {FAKE_PASSWORD_VALUE} again",
     )
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
     assert verdict.action == "replace"
-    # The value never leaves: it is absent from the forwarded body, which holds
-    # the redaction marker in its place.
+    # The sidecar reported only the first line; every other bare copy of the
+    # value, in another message too, is still absent from the forwarded body.
     assert FAKE_PASSWORD_VALUE.encode() not in verdict.body
-    content = json.loads(verdict.body)["messages"][0]["content"]
-    assert content == f'the docs show admin_password = "[REDACTED:{GENERIC_PASSWORD_TYPE}]"'
-    assert json.loads(verdict.detail) == {GENERIC_PASSWORD_TYPE: 1}
+    first, second = (m["content"] for m in json.loads(verdict.body)["messages"])
+    assert first == f"the docs show [REDACTED:{GENERIC_PASSWORD_TYPE}]"
+    marker = f"[REDACTED:{GENERIC_PASSWORD_TYPE}]"
+    assert second == f"so log in with {marker}, then type {marker} again"
     assert FAKE_PASSWORD_VALUE not in verdict.detail
+
+
+def test_a_redact_only_finding_without_its_value_is_refused(scanner):
+    reports_context_once(scanner, secret=False)
+    body = two_messages(FAKE_PASSWORD_LINE, f"again {FAKE_PASSWORD_VALUE}")
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+    assert UNLOCATED in verdict.detail
+    assert FAKE_PASSWORD_VALUE.encode() not in verdict.body
+
+
+def test_a_plain_span_from_an_older_client_is_refused_as_unlocated(scanner):
+    finds(scanner, FAKE_PASSWORD_LINE, GENERIC_PASSWORD_TYPE)
+    verdict = inspect(chat(FAKE_PASSWORD_LINE), policy=_redact_only_policy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+def test_without_redact_only_types_generic_password_is_refused(scanner):
+    reports_context_once(scanner)
+    verdict = inspect(chat(FAKE_PASSWORD_LINE), policy=EgressPolicy(), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 403)
 
 
 def test_redact_only_types_exempt_no_other_betterleaks_rule(scanner):
@@ -552,42 +616,19 @@ def test_a_private_key_is_still_refused_with_redact_only_types(scanner):
 
 
 def test_a_redact_only_finding_beside_a_blocked_one_is_refused(scanner):
-    def spans(text: str) -> list[Span]:
-        found = []
-        for needle, rule in (
-            (FAKE_PASSWORD_VALUE, GENERIC_PASSWORD_TYPE),
-            (SIDECAR_ONLY, SIDECAR_TYPE),
-        ):
-            at = text.find(needle)
-            if at >= 0:
-                found.append(Span(at, at + len(needle), rule, "secret"))
-        return found
-
-    scanner.spans.side_effect = spans
+    reports_context_once(scanner, extra=(SIDECAR_ONLY, SIDECAR_TYPE))
     body = chat(f"{FAKE_PASSWORD_LINE} and {SIDECAR_ONLY}")
     verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
     assert (verdict.action, verdict.status) == ("refuse", 403)
 
 
 def test_the_same_token_under_a_redact_only_and_a_blocked_rule_is_refused(scanner):
-    def spans(text: str) -> list[Span]:
-        at = text.find(SIDECAR_ONLY)
-        if at < 0:
-            return []
-        end = at + len(SIDECAR_ONLY)
-        return [
-            Span(at, end, GENERIC_PASSWORD_TYPE, "secret"),
-            Span(at, end, SIDECAR_TYPE, "secret"),
-        ]
-
-    scanner.spans.side_effect = spans
-    verdict = inspect(
-        chat(f"password = {SIDECAR_ONLY}"), policy=_redact_only_policy(), scanner=scanner
-    )
+    reports_context_once(scanner, extra=(FAKE_PASSWORD_LINE, SIDECAR_TYPE))
+    verdict = inspect(chat(FAKE_PASSWORD_LINE), policy=_redact_only_policy(), scanner=scanner)
     assert (verdict.action, verdict.status) == ("refuse", 403)
 
 
-def test_redact_only_types_come_from_settings(monkeypatch, scanner):
+def test_redact_only_types_come_from_settings(monkeypatch):
     monkeypatch.setenv("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES", GENERIC_PASSWORD_TYPE)
     loaded = EgressPolicy.from_settings(Settings())
     assert loaded.redact_only_types == frozenset({GENERIC_PASSWORD_TYPE})

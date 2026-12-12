@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 
 import pytest
-from corpus_detect import Span
 
 from scan_gate.config import Settings
 from scan_gate.egress import envoy
@@ -30,6 +29,7 @@ from scan_gate.egress.secretscan import (
     SecretScanTimeout,
     SecretScanTooLarge,
     SecretScanUnavailable,
+    SecretSpan,
     _DeadlineSocket,
     secret_scanner,
     span_type,
@@ -162,10 +162,34 @@ def test_findings_become_mapped_validated_spans(client, sidecar):
     text = f"token {FAKE_GHP} and more"
     start = text.index(FAKE_GHP)
     sidecar.findings((start, start + len(FAKE_GHP), "github-pat"), (0, 5, "auth0-client-secret.1"))
+    # An older sidecar sends no secret offsets: the secret is then unknown (-1).
     assert client.spans(text) == [
-        Span(start, start + len(FAKE_GHP), "secret:betterleaks:github-pat", "secret"),
-        Span(0, 5, "secret:betterleaks:auth0-client-secret_1", "secret"),
+        SecretSpan(start, start + len(FAKE_GHP), "secret:betterleaks:github-pat", "secret"),
+        SecretSpan(0, 5, "secret:betterleaks:auth0-client-secret_1", "secret"),
     ]
+
+
+def test_a_findings_secret_offsets_are_kept(client, sidecar):
+    text = 'admin_password = "Hunter2-Qx9Lm4Vb" end'
+    start, value = text.index("admin"), text.index("Hunter2")
+    finding = {
+        "start": start,
+        "end": text.index(" end"),
+        "rule_id": "generic-password",
+        "secret_start": value,
+        "secret_end": value + len("Hunter2-Qx9Lm4Vb"),
+    }
+    sidecar.reply = Reply(body=json.dumps({"findings": [finding]}).encode())
+    (span,) = client.spans(text)
+    assert isinstance(span, SecretSpan) and span.has_secret
+    assert text[span.secret_start : span.secret_end] == "Hunter2-Qx9Lm4Vb"
+
+
+def test_unknown_secret_offsets_are_minus_one(client, sidecar):
+    finding = {"start": 0, "end": 4, "rule_id": "x", "secret_start": -1, "secret_end": -1}
+    sidecar.reply = Reply(body=json.dumps({"findings": [finding]}).encode())
+    (span,) = client.spans("some text")
+    assert not span.has_secret
 
 
 def test_non_ascii_text_is_sent_as_utf8_with_code_point_offsets(client, sidecar):
@@ -219,6 +243,12 @@ def test_any_status_but_200_raises(client, sidecar, status):
         b'{"findings": [{"start": "0", "end": 3, "rule_id": "github-pat"}]}',
         b'{"findings": [{"start": 0, "end": true, "rule_id": "github-pat"}]}',
         b'{"findings": [{"start": 0, "end": 3, "rule_id": "' + b"a" * 60 + b'"}]}',
+        b'{"findings": [{"start": 1, "end": 3, "rule_id": "x", "secret_start": 0, "secret_end": 2}]}',
+        b'{"findings": [{"start": 0, "end": 3, "rule_id": "x", "secret_start": 1, "secret_end": 4}]}',
+        b'{"findings": [{"start": 0, "end": 3, "rule_id": "x", "secret_start": 2, "secret_end": 2}]}',
+        b'{"findings": [{"start": 0, "end": 3, "rule_id": "x", "secret_start": 1}]}',
+        b'{"findings": [{"start": 0, "end": 3, "rule_id": "x", "secret_start": "1", "secret_end": 2}]}',
+        b'{"findings": [{"start": 0, "end": 3, "rule_id": "x", "secret_start": true, "secret_end": 2}]}',
         b"\xff\xfe",
     ],
 )
