@@ -47,8 +47,10 @@ import json
 import logging
 import unicodedata
 from bisect import bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 from corpus_detect import Span, redact
 
@@ -72,8 +74,8 @@ MIN_REDACT_LEN = 8
 #: The count key for a redact-only value that is still in the body after
 #: redaction. Only message text is redacted, so a copy can stay in another
 #: field (Responses ``instructions``, tool descriptions, a message ``name``)
-#: or in a changed form: other case, other Unicode normalization, JSON-escaped
-#: or base64. It always refuses. A value split into parts is not found; the
+#: or in a changed form: other case, other Unicode normalization, JSON-escaped,
+#: URL-encoded, hex or base64. It always refuses. A value split into parts is not found; the
 #: gate stops accidental copies, not a sender who hides a value on purpose.
 RESIDUAL = "secret:residual"
 
@@ -252,15 +254,40 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
 
-def _strings(obj: Any) -> list[str]:
-    """Every string in a parsed JSON value, dict keys included."""
-    if isinstance(obj, str):
-        return [obj]
-    if isinstance(obj, dict):
-        return [s for k, v in obj.items() for s in (k, *_strings(v))]
-    if isinstance(obj, list):
-        return [s for v in obj for s in _strings(v)]
-    return []
+def _strings(obj: Any) -> Iterator[str]:
+    """Every string in a parsed JSON value, dict keys included.
+
+    Walks with an explicit stack, so deep nesting costs no more than flat data.
+    """
+    stack = [obj]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            for key, value in item.items():
+                yield key
+                stack.append(value)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _base64_forms(raw: bytes) -> set[str]:
+    """The base64 text of ``raw`` at each of the three byte alignments.
+
+    A value inside a larger encoded blob (``user:password`` in a Basic-auth or
+    Docker config) starts 0, 1 or 2 bytes into a 3-byte group. For each
+    alignment, keep only the characters that depend on ``raw`` alone: drop the
+    leading ones that carry prefix bits and the last one when it carries
+    padding bits.
+    """
+    forms: set[str] = set()
+    for k in range(3):
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            text = encode(b"\0" * k + raw).decode().rstrip("=")
+            end = len(text) - (1 if (k + len(raw)) % 3 else 0)
+            forms.add(text[-(-8 * k // 6) : end])
+    return forms
 
 
 def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
@@ -268,7 +295,8 @@ def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
 
     Looks in every string and in the serialized body (numbers and keys too),
     for each value as written, JSON-escaped (with and without ASCII escapes),
-    each of those in :func:`_fold` form, and its standard and URL-safe base64.
+    URL-encoded and in hex, each of those in :func:`_fold` form, and its
+    standard and URL-safe base64 at every alignment (:func:`_base64_forms`).
     """
     if not values:
         return False
@@ -276,16 +304,16 @@ def residual_values(data: dict[str, Any], values: frozenset[str]) -> bool:
     folded = [_fold(text) for text in plain]
     for value in values:
         raw = value.encode()
-        encoded = {
-            base64.b64encode(raw).decode().rstrip("="),
-            base64.urlsafe_b64encode(raw).decode().rstrip("="),
-        }
+        encoded = _base64_forms(raw)
         changed = {
             _fold(form)
             for form in (
                 value,
                 json.dumps(value)[1:-1],
                 json.dumps(value, ensure_ascii=False)[1:-1],
+                quote(value, safe=""),
+                quote_plus(value, safe=""),
+                raw.hex(),
             )
         }
         if any(form in text for text in plain for form in encoded):
@@ -307,8 +335,8 @@ def scan_body(
     A finding of a type in ``redact_only_types`` also masks every copy of its
     captured value in every text, since only the span the rule matched is
     reported and the request is not refused. A finding whose value is unknown
-    (an older sidecar, or a value decoded from an encoding) counts as
-    :data:`UNLOCATED`, and one whose value is shorter than
+    (an older sidecar, or a value decoded from an encoding) or holds white space
+    counts as :data:`UNLOCATED`, and one whose value is shorter than
     :data:`MIN_REDACT_LEN` counts as :data:`SHORT`, for the caller to refuse.
 
     The texts are joined with :data:`SEPARATOR` and scanned once, and each span
@@ -335,7 +363,7 @@ def scan_body(
                 if isinstance(span, SecretSpan) and span.has_secret
                 else ""
             )
-            if not value or SEPARATOR in value:
+            if not value or any(c.isspace() for c in value):
                 refused[UNLOCATED] = refused.get(UNLOCATED, 0) + 1
             elif len(value) < MIN_REDACT_LEN:
                 refused[SHORT] = refused.get(SHORT, 0) + 1

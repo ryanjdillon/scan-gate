@@ -64,14 +64,15 @@ The value never leaves the network:
   every copy of that value in every text of the body, not only the one the
   rule matched.
 - When the sidecar cannot give the value (a value decoded from base64, or a
-  sidecar older than v0.4.0), the gate refuses the request
-  (`secret:unlocated`).
+  sidecar older than v0.4.0), or the value holds white space, the gate
+  refuses the request (`secret:unlocated`).
 - When the value is shorter than 8 characters, the gate refuses the request
   (`secret:short`). A short value also matches common words and numbers.
 - The gate redacts only message text. After redaction, it looks for the
   value in every string of the body, and in the serialized body. It looks for
   the value as written, in other case and Unicode normalization, JSON-escaped,
-  and in base64. When it finds a copy, it refuses the request
+  URL-encoded, in hex, and in base64 (also inside a larger blob, such as
+  `user:password`). When it finds a copy, it refuses the request
   (`secret:residual`). Examples are a copy in Responses `instructions` or in a
   tool description.
 - The gate does not find a value split into parts or hidden on purpose. It
