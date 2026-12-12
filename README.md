@@ -62,6 +62,7 @@ being sent. A Betterleaks finding refuses the request (403) under the default
 | `CORPUS_SCAN_GATE_PASS_UNPARSEABLE` | `false` |
 | `CORPUS_SCAN_GATE_FAIL_OPEN` | deprecated alias of `PASS_UNPARSEABLE` |
 | `CORPUS_SCAN_GATE_BLOCK_TYPES` | `private_key,secret:betterleaks:*` |
+| `CORPUS_SCAN_GATE_REDACT_ONLY_TYPES` | none |
 | `CORPUS_SCAN_GATE_SKIP_MODELS` | none |
 | `CORPUS_SCAN_GATE_BATCH_CLIENTS` | none |
 | `CORPUS_SCAN_GATE_BATCH_MAX_BYTES` | `65536` |

@@ -92,8 +92,10 @@ request carrying any secret Betterleaks finds is refused (403), not merely
 masked. Blocking reads corpus-detect's per-span `counts`, plus every sidecar
 span type those leave out: when both detectors find the same token, it is
 masked under corpus-detect's type (`github_token`) but still counted under the
-Betterleaks one, so the block holds. See
-[block types](configuration.md#block-types).
+Betterleaks one, so the block holds. A type in `REDACT_ONLY_TYPES` is the
+exception: it is masked and the request goes on, unless another finding in
+the same request is blocked. See [block types](configuration.md#block-types)
+and [redact-only types](configuration.md#redact-only-types).
 
 **Fail closed.** Anything short of a well-formed 200 from the sidecar is an
 error, and the adapter refuses it (`scan_error`). See
