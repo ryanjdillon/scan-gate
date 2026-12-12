@@ -11,7 +11,9 @@ Only detection types and counts are logged, never a matched value or a body.
 
 For each body, in order: a body that is not a JSON object is refused (or passed,
 when `CORPUS_SCAN_GATE_PASS_UNPARSEABLE` is set and the body is complete; an
-incomplete one, a chunk of a larger body, is always refused with `unbuffered`); a model in `CORPUS_SCAN_GATE_SKIP_MODELS` passes unscanned; a batch client's
+incomplete one, a chunk of a larger body, is always refused with `unbuffered`;
+a body with a non-finite number, `NaN`, `Infinity` or a number too large for
+a float, is always refused with `non_finite_number`); a model in `CORPUS_SCAN_GATE_SKIP_MODELS` passes unscanned; a batch client's
 oversized body gets a 413; otherwise every string in the body is scanned by
 corpus-detect and the [secretscan sidecar](#the-secret-scan-sidecar) (see
 [What is scanned](#what-is-scanned)), free text is redacted, and a finding in
@@ -72,12 +74,16 @@ national id) is not counted, and the request goes on with it. So an email in
 a schema example passes, and the same email in the tool's description is
 redacted. Dict keys are scanned because they carry text too (`metadata` keys,
 tool argument names), and they are never rewritten. Numbers are scanned
-because a long digit run can be a secret. Each distinct scan-only string is
+because a long digit run can be a secret. Each number is kept as written in
+the body, so the scan sees every digit, and a redacted body writes it back
+unchanged (`0.70` stays `0.70`). Each distinct scan-only string is
 scanned once, as it cannot change.
 
 **Inline binary data** is not scanned. Base64 image, audio and file data would
 only fill the sidecar's size limit and match high-entropy rules. Only these
-content-part shapes are skipped, named by the part's `type`, and only when the
+content-part shapes are skipped, and only in a real content part: a dict in a
+`content` list (or a Responses `function_call_output` `output` list) whose
+`type` names the shape. They are skipped only when the
 value is a `data:` URL with a standard base64 payload or, where noted, bare
 standard base64 of at least 256 characters:
 
