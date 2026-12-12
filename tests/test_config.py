@@ -111,3 +111,34 @@ def test_malformed_block_types_refuse_to_start(monkeypatch, value, reason):
 def test_well_formed_block_types_are_accepted(monkeypatch, value):
     monkeypatch.setenv("CORPUS_SCAN_GATE_BLOCK_TYPES", value)
     assert Settings().scan_gate_block_types == value
+
+
+def test_redact_only_types_default_to_none():
+    assert Settings().scan_gate_redact_only_types == ""
+
+
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ("secret:betterleaks:*", "only exact type names"),
+        ("*", "only exact type names"),
+        ("secret:betterleaks:generic-*", "only exact type names"),
+        ("private_key", "always refused"),
+        ("secret:betterleaks:generic-password, private_key", "always refused"),
+        ("secret:betterleaks:generic-password,", "empty entry"),
+        ("a,,b", "empty entry"),
+    ],
+)
+def test_malformed_redact_only_types_refuse_to_start(monkeypatch, value, reason):
+    monkeypatch.setenv("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES", value)
+    with pytest.raises(ValidationError, match=reason):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "secret:betterleaks:generic-password", " email , secret:betterleaks:generic-password "],
+)
+def test_well_formed_redact_only_types_are_accepted(monkeypatch, value):
+    monkeypatch.setenv("CORPUS_SCAN_GATE_REDACT_ONLY_TYPES", value)
+    assert Settings().scan_gate_redact_only_types == value

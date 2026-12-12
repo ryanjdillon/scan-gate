@@ -22,7 +22,8 @@ The policy, in order:
 4. Every message's text is redacted, by corpus-detect together with the spans
    the Betterleaks sidecar finds (one sidecar call per body). A finding whose
    type is in ``block_types`` (an entry ending in ``*`` matches a prefix)
-   refuses the request (403) instead. A body whose text is over the sidecar's
+   refuses the request (403) instead, unless the type is in
+   ``redact_only_types``: such a finding stays redacted and the request goes on. A body whose text is over the sidecar's
    size limit is refused (413, ``too_large_to_scan``) without being sent.
 
 An exception raised while inspecting is not a step of the policy: the adapter
@@ -58,6 +59,7 @@ class EgressPolicy:
 
     pass_unparseable: bool = False
     block_types: frozenset[str] = frozenset({"private_key", "secret:betterleaks:*"})
+    redact_only_types: frozenset[str] = field(default_factory=frozenset)
     skip_models: frozenset[str] = field(default_factory=frozenset)
     batch_clients: frozenset[str] = field(default_factory=frozenset)
     batch_max_bytes: int = 65536
@@ -69,6 +71,7 @@ class EgressPolicy:
         return cls(
             pass_unparseable=config.pass_unparseable,
             block_types=_names(config.scan_gate_block_types),
+            redact_only_types=_names(config.scan_gate_redact_only_types),
             skip_models=_names(config.scan_gate_skip_models),
             batch_clients=_names(config.scan_gate_batch_clients),
             batch_max_bytes=config.scan_gate_batch_max_bytes,
@@ -78,8 +81,11 @@ class EgressPolicy:
         """Whether a finding of ``entity_type`` refuses the request.
 
         A ``block_types`` entry matches a type exactly, or, ending in ``*``,
-        every type starting with what comes before it.
+        every type starting with what comes before it. A type in
+        ``redact_only_types`` (exact names) is never blocked; it is redacted.
         """
+        if entity_type in self.redact_only_types:
+            return False
         return any(
             entity_type.startswith(entry[:-1]) if entry.endswith("*") else entity_type == entry
             for entry in self.block_types
