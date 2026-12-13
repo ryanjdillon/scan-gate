@@ -24,7 +24,7 @@ sidecar's socket and the variables below.
 
 ```sh
 docker run --rm -p 9002:9002 -v secretscan:/run/secretscan \
-  ghcr.io/ryanjdillon/scan-gate:v0.5.0
+  ghcr.io/ryanjdillon/scan-gate:v0.6.0
 ```
 
 With no sidecar on that socket every scanned request is refused; for a local
