@@ -8,8 +8,10 @@ tested in ``test_secretscan.py``). All secrets are fake vectors.
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import logging
+import random
 import textwrap
 import unicodedata
 from unittest.mock import create_autospec
@@ -1326,7 +1328,8 @@ def test_malformed_tools_are_scanned_but_not_redacted(policy, scanner):
 # --------------------------------------------------------------------------- #
 # inline binary data
 # --------------------------------------------------------------------------- #
-BLOB = base64.b64encode(bytes(range(256)) * 64).decode()
+# Binary data: a PNG signature, then bytes that do not decode to text.
+BLOB = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 64).decode()
 # A raw key made only of base64 characters.
 AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
@@ -1399,6 +1402,14 @@ def test_inline_binary_data_is_not_sent_to_the_sidecar(policy, scanner):
         pytest.param(
             {"type": "image", "source": {"type": "base64", "data": FAKE_GHP}},
             id="base64-source-not-base64",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": f"data:image/png;base64,{FAKE_GHP}x"},
+            id="data-url-with-a-broken-base64-length",
+        ),
+        pytest.param(
+            {"type": "input_image", "image_url": f"data:image/png;base64,{FAKE_GHP}!!"},
+            id="data-url-with-a-non-base64-character",
         ),
         pytest.param({"type": "other", "data": FAKE_GHP}, id="data-under-an-unknown-parent"),
         pytest.param({"type": "file", "file": {"file_data": AWS_KEY}}, id="short-file-data"),
@@ -1631,6 +1642,133 @@ def test_text_attachments_over_the_decode_limit_are_refused(scanner):
     assert (verdict.action, verdict.status) == ("refuse", 413)
     assert verdict.detail == "too_large_to_scan"
     scanner.spans.assert_not_called()
+
+
+def _file(data: str) -> dict:
+    return {"type": "file", "file": {"file_data": data}}
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode()
+
+
+# Text before the token that UTF-16 does not write with NUL bytes.
+CJK = "\u65e5\u672c\u8a9e" * 100
+
+
+@pytest.mark.parametrize(
+    ("part", "decoded"),
+    [
+        pytest.param(
+            _file(_b64(("# caf\u00e9\n" + ENV_TEXT).encode("cp1252"))), ENV_TEXT, id="cp1252"
+        ),
+        pytest.param(_file(_b64(ENV_TEXT.encode("utf-16"))), ENV_TEXT, id="utf-16-bom"),
+        pytest.param(_file(_b64(codecs.BOM_UTF8 + ENV_TEXT.encode())), ENV_TEXT, id="utf-8-bom"),
+        pytest.param(_file(_b64(ENV_TEXT.encode("utf-16-le"))), ENV_TEXT, id="utf-16-le-nul"),
+        pytest.param(_file(_b64(ENV_TEXT.encode("utf-16-be"))), ENV_TEXT, id="utf-16-be-nul"),
+        pytest.param(
+            _file(
+                "data:text/plain;charset=UTF-16LE;base64,"
+                + _b64((CJK + ENV_TEXT).encode("utf-16-le"))
+            ),
+            ENV_TEXT,
+            id="utf-16-by-charset",
+        ),
+        pytest.param(
+            _file("data:;charset=bogus;base64," + _b64(ENV_TEXT.encode())),
+            ENV_TEXT,
+            id="unknown-charset",
+        ),
+        pytest.param(
+            _file("data:text/plain;charset=base64;base64," + _b64(ENV_TEXT.encode())),
+            ENV_TEXT,
+            id="charset-not-a-text-encoding",
+        ),
+        pytest.param(_file(_b64(b"\0" + ENV_TEXT.encode())), ENV_TEXT, id="nul-first"),
+        pytest.param(
+            _file(_b64(b"\x89PNG\r\n\x1a\n" + ENV_TEXT.encode())), ENV_TEXT, id="png-magic"
+        ),
+        pytest.param(
+            _anthropic_source(
+                "image",
+                "image/png",
+                _b64(b"\x89PNG\r\n\x1a\n" + ENV_TEXT.encode() * 40),
+            ),
+            ENV_TEXT,
+            id="png-magic-long",
+        ),
+        pytest.param(
+            {
+                "type": "tool_result",
+                "content": [_anthropic_source("document", "text/plain", ENV_B64)],
+            },
+            ENV_TEXT,
+            id="tool-result-document",
+        ),
+    ],
+)
+def test_text_in_any_encoding_or_behind_a_signature_is_scanned(scanner, part, decoded):
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(_content(part), policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+    assert decoded in scanner.spans.call_args.args[0]
+
+
+def test_a_url_safe_unpadded_wrapped_data_url_is_decoded(scanner):
+    text = ENV_TEXT + "# >>>?\n"
+    encoded = base64.urlsafe_b64encode(text.encode()).decode()
+    assert ("-" in encoded or "_" in encoded) and encoded.endswith("=")
+    wrapped = "\n".join(encoded.rstrip("=")[i : i + 76] for i in range(0, len(encoded), 76))
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(
+        _content(_file(f"data:text/plain;base64,{wrapped}")), policy=EgressPolicy(), scanner=scanner
+    )
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+    assert text in scanner.spans.call_args.args[0]
+
+
+def test_a_short_data_url_that_is_not_text_is_also_scanned_as_written(scanner):
+    finds(scanner, AWS_KEY)
+    body = _content({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{AWS_KEY}"}})
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+
+
+# Seeded, so the bytes are the same in each run; they do not decode to text.
+NOISE = random.Random(1185).randbytes(24000)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(
+            b"%PDF-1.7\n" + b"1 0 obj << /Type /Catalog >> endobj\n" * 30 + NOISE, id="pdf"
+        ),
+        pytest.param(b"\xff\xd8\xff\xe0" + NOISE, id="jpeg"),
+        pytest.param(b"\0\0\0\x18ftypheic" + NOISE, id="heic"),
+        pytest.param(b"ID3\x04" + NOISE, id="mp3-id3"),
+        pytest.param(b"\xff\xfb\x90" + NOISE, id="mp3-frame"),
+        pytest.param(b"RIFF\x24\x08\0\0WAVEfmt " + NOISE, id="wav"),
+        pytest.param(b"PK\x03\x04" + NOISE, id="docx"),
+    ],
+)
+def test_real_binary_data_is_skipped(scanner, raw):
+    body = _content(
+        {"type": "file", "file": {"file_data": f"data:application/octet-stream;base64,{_b64(raw)}"}}
+    )
+    assert inspect(body, policy=EgressPolicy(), scanner=scanner).action == "pass"
+    sent = scanner.spans.call_args.args[0]
+    assert "Catalog" not in sent and _b64(raw)[:64] not in sent
+
+
+def test_a_content_list_outside_a_message_holds_no_parts(scanner):
+    finds(scanner, TOKEN_BLOB)
+    body = _with(
+        input="hi",
+        metadata={"content": [{"type": "file", "file": {"file_data": TOKEN_BLOB}}]},
+    )
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, SCAN_ONLY)
 
 
 def test_a_large_image_is_not_held_to_the_decode_limit(scanner):

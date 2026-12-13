@@ -311,39 +311,55 @@ def _text_slots(data: dict[str, Any]) -> list[_Slot]:
 
 #: Standard base64, as OpenAI and Anthropic take inline binary data. The URL-safe
 #: alphabet is left out: ``_`` and ``-`` are common in tokens, so such a value
-#: is scanned.
+#: is scanned. A ``data:`` URL payload may also use :data:`_LOOSE_BASE64`.
 _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+
+#: Base64 as a ``data:`` URL may carry it: the URL-safe alphabet too, white
+#: space and line breaks, and padding left out.
+_LOOSE_BASE64 = re.compile(r"[A-Za-z0-9+/_\- \t\r\n]*(?:=[ \t\r\n]*){0,2}")
 
 #: A ``data:`` URL with a base64 payload; the payload starts at ``end()``.
 _DATA_URL = re.compile(r"data:[^,]*;base64,")
 
 
-#: An inline payload: its base64 text and its declared media type, in lower
-#: case (``""`` when the request gives none).
-_Blob = tuple[str, str]
+#: An inline payload: its base64 text, its declared media type in lower case,
+#: and its declared ``charset`` (each ``""`` when the request gives none).
+_Blob = tuple[str, str, str]
 
 
 def _is_base64(value: str) -> bool:
     return len(value) % 4 == 0 and _BASE64.fullmatch(value) is not None
 
 
+def _is_loose_base64(value: str) -> bool:
+    if _LOOSE_BASE64.fullmatch(value) is None:
+        return False
+    data = len(value) - sum(map(value.count, " \t\r\n="))
+    return data % 4 != 1
+
+
 def _data_url(value: str) -> _Blob | None:
-    """The payload and media type of a ``data:`` URL with a base64 payload."""
+    """The payload, media type and charset of a ``data:`` URL with a base64 payload."""
     header = _DATA_URL.match(value)
-    if header is None or not _is_base64(payload := value[header.end() :]):
+    if header is None or not _is_loose_base64(payload := value[header.end() :]):
         return None
-    return payload, value[5 : header.end()].split(";")[0].strip().lower()
+    media_type, *params = value[5 : header.end()].split(";")
+    charset = next(
+        (p.split("=", 1)[1] for p in params if p.strip().lower().startswith("charset=")), ""
+    )
+    return payload, media_type.strip().lower(), charset.strip().strip('"').lower()
 
 
 def _blob(value: str) -> _Blob | None:
     """A ``data:`` URL with a base64 payload, or long bare base64 (no media type)."""
     if (found := _data_url(value)) is not None:
         return found
-    return (value, "") if len(value) >= MIN_BINARY_LEN and _is_base64(value) else None
+    return (value, "", "") if len(value) >= MIN_BINARY_LEN and _is_base64(value) else None
 
 
 #: The keys whose list holds content parts: a message's or item's ``content``,
-#: and a Responses ``function_call_output`` item's ``output``.
+#: and a Responses ``function_call_output`` item's ``output``; see
+#: :func:`_scan_only_texts`.
 _PART_LISTS = frozenset({"content", "output"})
 
 
@@ -356,8 +372,7 @@ def _inline_payload(
 ) -> _Blob | None:
     """The inline payload that ``container[key]`` holds, or ``None``.
     ``container`` is ``holder[slot]``, when a dict holds it, and ``parts``
-    holds the ``id`` of each content part: a dict in a list under a key in
-    :data:`_PART_LISTS`.
+    holds the ``id`` of each content part (see :func:`_scan_only_texts`).
 
     The string itself is not scanned: base64 image, audio or file data would
     only fill the sidecar's size limit and match high-entropy rules. Its text
@@ -392,7 +407,7 @@ def _inline_payload(
         found = _blob(value)
         media_type = container.get("media_type")
         if found is not None and not found[1] and isinstance(media_type, str):
-            return found[0], media_type.strip().lower()
+            return found[0], media_type.strip().lower(), found[2]
         return found
     return None
 
@@ -419,9 +434,40 @@ _TEXT_TYPES = frozenset(
     }
 )
 
-#: How many base64 characters of a payload with no text media type are decoded
-#: to tell text from binary data.
+#: The first bytes of the binary formats that are sent inline: images (PNG,
+#: JPEG, GIF, WebP, BMP, TIFF), audio (WAV, OGG, FLAC, MP3 with an ID3 tag),
+#: video (WebM, Matroska), PDF, ZIP (with Office files), old Office files,
+#: gzip and 7z. MP3 and AAC frames (``0xFFF?``) and ISO media (``ftyp`` at
+#: byte 4: MP4, MOV, HEIC, AVIF) are matched in :func:`_has_signature`.
+_SIGNATURES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",
+    b"BM",
+    b"II*\x00",
+    b"MM\x00*",
+    b"OggS",
+    b"fLaC",
+    b"ID3",
+    b"\x1a\x45\xdf\xa3",
+    b"%PDF-",
+    b"PK\x03\x04",
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+    b"\x1f\x8b",
+    b"7z\xbc\xaf\x27\x1c",
+)
+
+#: How many base64 characters each sample of a payload holds; see
+#: :func:`_samples`. A multiple of 8, so a sample starts on a whole byte pair
+#: and UTF-16 text decodes in step.
 _SNIFF_CHARS = 4096
+
+#: The share of characters in a sample, decoded as text, that must be printable
+#: or white space for a payload with a binary signature to count as text.
+#: Compressed image and audio data reaches about 0.4.
+_TEXT_SHARE = 0.8
 
 
 def _is_text_type(media_type: str) -> bool:
@@ -432,51 +478,123 @@ def _is_text_type(media_type: str) -> bool:
     )
 
 
-def _looks_like_text(payload: str) -> bool:
-    """Whether the start of a base64 payload decodes to UTF-8 text with no NUL.
+def _has_signature(raw: bytes) -> bool:
+    return (
+        raw.startswith(_SIGNATURES)
+        or raw[4:8] == b"ftyp"
+        or (len(raw) > 1 and raw[0] == 0xFF and raw[1] & 0xF0 == 0xF0)
+    )
 
-    Image, audio, PDF and Office data fail this in their first bytes (a PNG
-    starts with ``0x89``, a JPEG with ``0xFF``, a WAV header holds NUL bytes).
-    A character cut off at the end of the sample is not an error.
-    """
-    head = payload[:_SNIFF_CHARS]
-    raw = base64.b64decode(head)
-    if b"\0" in raw:
-        return False
+
+def _b64decode(payload: str) -> bytes:
+    """Decode a payload that :func:`_is_base64` or :func:`_is_loose_base64` accepts."""
+    if not _is_base64(payload):
+        payload = "".join(payload.split()).rstrip("=").replace("-", "+").replace("_", "/")
+        payload += "=" * (-len(payload) % 4)
+    return base64.b64decode(payload)
+
+
+def _samples(payload: str) -> list[bytes]:
+    """The decoded start, middle and end of a payload, :data:`_SNIFF_CHARS`
+    base64 characters each, or all of it when it is short. A loose payload
+    (white space can shift the 4-character groups) gives its start only."""
+    if not _is_base64(payload):
+        return [_b64decode(payload[: 2 * _SNIFF_CHARS])[: _SNIFF_CHARS // 4 * 3]]
+    if len(payload) <= 3 * _SNIFF_CHARS:
+        return [base64.b64decode(payload)]
+    middle = len(payload) // 2 // 8 * 8
+    end = (len(payload) - _SNIFF_CHARS) // 8 * 8
+    return [base64.b64decode(payload[at : at + _SNIFF_CHARS]) for at in (0, middle, end)]
+
+
+def _encoding(raw: bytes, charset: str) -> str:
+    """The text encoding of ``raw``: from a byte-order mark, else from the NUL
+    in every other byte that UTF-16 gives Latin text, else ``charset``, else
+    UTF-8."""
+    if raw.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    even, odd = raw[:512:2], raw[1:512:2]
+    if len(odd) >= 2 and odd.count(0) >= 0.9 * len(odd) > even.count(0):
+        return "utf-16-le"
+    if len(odd) >= 2 and even.count(0) >= 0.9 * len(even) > odd.count(0):
+        return "utf-16-be"
     try:
-        codecs.getincrementaldecoder("utf-8")().decode(raw, final=len(head) == len(payload))
-    except UnicodeDecodeError:
+        return codecs.lookup(charset).name if charset else "utf-8"
+    except LookupError:
+        return "utf-8"
+
+
+def _decode(raw: bytes, encoding: str) -> str:
+    """``raw`` as text, each invalid byte replaced; UTF-8 when ``encoding`` is
+    not a text encoding (``base64``, ``rot13``)."""
+    try:
+        return raw.decode(encoding, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _text_share(text: str) -> float:
+    shown = sum(1 for c in text if (c.isprintable() and c != "\ufffd") or c in "\t\n\r")
+    return shown / max(len(text), 1)
+
+
+def _is_binary_data(payload: str, encoding: str) -> bool:
+    """Whether a payload is binary data, which is not scanned: its first bytes
+    match a known binary format (:data:`_SIGNATURES`), and its start, middle
+    and end do not decode mostly to text (:data:`_TEXT_SHARE`).
+
+    Everything else is text, whatever it declares. The signature alone is not
+    enough: a PNG signature in front of a ``.env`` file must not hide it. The
+    samples catch a text file behind a signature, and a PDF whose first
+    objects are text before its compressed streams. They do not catch a value
+    placed on purpose in the binary part of a real file.
+    """
+    samples = _samples(payload)
+    if not _has_signature(samples[0]):
         return False
-    return True
+    return _text_share("".join(_decode(raw, encoding) for raw in samples)) < _TEXT_SHARE
 
 
-def _attachment_texts(blobs: dict[str, str], max_bytes: int) -> list[str]:
-    """The decoded text of each inline payload (``{payload: media type}``) that
-    is text.
+def _attachment_texts(blobs: dict[str, tuple[str, str]], max_bytes: int) -> list[str]:
+    """The decoded text of each inline payload (``{payload: (media type,
+    charset)}``) that is not binary data.
 
-    A payload is text when its declared media type is (:func:`_is_text_type`),
-    or when its start decodes to text (:func:`_looks_like_text`), whatever
-    type it declares: the type is the sender's word, and text sent as
+    A payload with a text media type (:func:`_is_text_type`) is always text.
+    Any other payload is text unless :func:`_is_binary_data` says it is
+    binary: the declared type is the sender's word, and text sent as
     ``input_audio`` or ``image/png`` must not leave unscanned. Text is decoded
-    as UTF-8, with each invalid byte replaced. Text in another encoding
-    (UTF-16) is taken for binary data and skipped, and so is the text inside
-    a PDF or an Office file: extracting it would need a parser for each
+    in its :func:`_encoding`, with each invalid byte replaced, so a Latin-1 or
+    cp1252 file loses only its non-ASCII characters. A loose ``data:`` URL
+    payload, or one shorter than :data:`MIN_BINARY_LEN`, that does not decode
+    mostly to text is also scanned as written: it may be a token that only
+    looks like base64. Text inside a PDF
+    or an Office file is not extracted: that would need a parser for each
     format in the gate.
 
-    Raises :class:`SecretScanTooLarge` when the decoded text of all payloads
-    together would be over ``max_bytes``, before it is decoded: a text
-    attachment that cannot be scanned must not pass.
+    Raises :class:`SecretScanTooLarge` when the decoded text of all text
+    payloads together could be over ``max_bytes``, before it is decoded: a
+    text attachment that cannot be scanned must not pass.
     """
     texts: list[str] = []
     total = 0
-    for payload, media_type in blobs.items():
-        if not payload or not (_is_text_type(media_type) or _looks_like_text(payload)):
+    for payload, (media_type, charset) in blobs.items():
+        if not payload.strip(" \t\r\n="):
             continue
-        total += len(payload) // 4 * 3
+        encoding = _encoding(_samples(payload)[0], charset)
+        if not _is_text_type(media_type) and _is_binary_data(payload, encoding):
+            continue
+        total += len(payload) // 4 * 3 + 3
         if total > max_bytes:
             log.warning("egress: text attachments over the %d-byte decode limit", max_bytes)
             raise SecretScanTooLarge("too_large_to_scan")
-        texts.append(base64.b64decode(payload).decode("utf-8", errors="replace"))
+        text = _decode(_b64decode(payload), encoding)
+        texts.append(text)
+        if (len(payload) < MIN_BINARY_LEN or not _is_base64(payload)) and _text_share(
+            text
+        ) < _TEXT_SHARE:
+            texts.append(payload)
     return texts
 
 
@@ -542,12 +660,19 @@ def dumps(data: Any, *, ensure_ascii: bool = True) -> str:
 
 def _scan_only_texts(
     data: dict[str, Any], rewritable: set[tuple[int, Any]]
-) -> tuple[list[str], dict[str, str]]:
+) -> tuple[list[str], dict[str, tuple[str, str]]]:
     """Every distinct string in ``data`` that is not in ``rewritable`` (as
     ``(id(container), key)``) or an inline payload: each dict key, each other
     string value, and the JSON text of each number, in the order first found.
     Also each distinct inline payload (:func:`_inline_payload`), as
-    ``{payload: media type}``; a text media type wins over another one.
+    ``{payload: (media type, charset)}``; a text media type wins over
+    another one.
+
+    A content part is a dict in the ``content`` or ``output`` list of a
+    message or item (a dict in the top-level ``messages`` or ``input`` list),
+    or in the ``content`` list of such a part of type ``tool_result``. A dict
+    in a ``content`` list anywhere else is not a part, so its strings are
+    scanned as they are.
 
     A key is never rewritten: a schema's property names are listed again in its
     ``required``, and tool input keys are argument names. A number is scanned,
@@ -557,7 +682,8 @@ def _scan_only_texts(
     explicit stack, so deep nesting costs no more than flat data.
     """
     texts: dict[str, None] = {}
-    blobs: dict[str, str] = {}
+    blobs: dict[str, tuple[str, str]] = {}
+    messages: set[int] = set()
     parts: set[int] = set()
     # Each entry: a dict or list, the dict that holds it (for a list's items,
     # the list's holder), and the key it sits under there.
@@ -573,8 +699,14 @@ def _scan_only_texts(
                 if is_dict:
                     stack.append((value, obj, key))
                 else:
-                    if slot in _PART_LISTS and isinstance(value, dict):
-                        parts.add(id(value))
+                    if isinstance(value, dict):
+                        if holder is data and slot in ("messages", "input"):
+                            messages.add(id(value))
+                        elif slot in _PART_LISTS and (
+                            id(holder) in messages
+                            or (id(holder) in parts and holder.get("type") == "tool_result")
+                        ):
+                            parts.add(id(value))
                     stack.append((value, holder, slot))
             elif isinstance(value, Number):
                 texts[value.text] = None
@@ -587,8 +719,8 @@ def _scan_only_texts(
                 or (found := _inline_payload(obj, key, holder, slot, value, parts)) is None
             ):
                 texts[value] = None
-            elif not _is_text_type(blobs.get(found[0], "")):
-                blobs[found[0]] = found[1]
+            elif not _is_text_type(blobs.get(found[0], ("", ""))[0]):
+                blobs[found[0]] = found[1:]
     return list(texts), blobs
 
 
