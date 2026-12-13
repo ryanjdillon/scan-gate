@@ -82,12 +82,15 @@ scanned once, as it cannot change.
 
 **Inline payloads** are not scanned as strings. Base64 image, audio and file
 data would only fill the sidecar's size limit and match high-entropy rules.
-When a payload is text, its decoded text is scanned instead; see
+Unless the payload is binary data, its decoded text is scanned instead; see
 [Inline text attachments](#inline-text-attachments). Only these content-part
-shapes hold a payload, and only in a real content part: a dict in a `content`
-list (or a Responses `function_call_output` `output` list) whose `type` names
-the shape. They hold one only when the value is a `data:` URL with a standard
-base64 payload or, where noted, bare standard base64 of at least 256
+shapes hold a payload, and only in a real content part. A content part is a
+dict in the `content` list (or a Responses `function_call_output` `output`
+list) of a message or item, that is a dict in the top-level `messages` or
+`input` list, or in the `content` list of such a part of type `tool_result`.
+Its `type` must name the shape. A `content` list anywhere else (under
+`metadata`) holds no parts. A value holds a payload only when it is a `data:`
+URL with a base64 payload or, where noted, bare standard base64 of at least 256
 characters:
 
 - OpenAI chat `image_url` part's `image_url.url` and Responses `input_image`
@@ -98,50 +101,78 @@ characters:
 - Anthropic `image` and `document` part's `source.data`, when `source.type` is
   `base64`: bare base64, with the media type in `source.media_type`.
 
-Any other value under these keys is scanned like any other string: an `https`
-image URL, a text document source, a short value such as a raw access key, or
-the same key outside its content part (`metadata.image_url`). Binary data in
-any other shape is scanned too: a large blob then gets a 413, never a pass.
+A `data:` URL payload may use standard or URL-safe base64, with or without
+padding, and with white space or line breaks. Bare base64 must be standard
+and padded. Any other value under these keys is scanned like any other
+string: an `https` image URL, a text document source, a short bare value such
+as a raw access key, or the same key outside its content part
+(`metadata.image_url`). Binary data in any other shape is scanned too: a
+large blob then gets a 413, never a pass.
+
+Gemini `inline_data` (`contents[].parts[].inline_data.data`) is not a known
+shape: it is scanned as a string, and a large one gets a 413. This is a
+known gap.
 
 ### Inline text attachments
 
 A text file sent as a base64 payload (a `.env` file as `file_data`, a
 `data:text/plain;base64,…` URL, an Anthropic `document` with
 `media_type: text/plain`) is decoded, and its text is scanned in the same
-sidecar call and by corpus-detect. A payload is text when:
+sidecar call and by corpus-detect.
 
-- its media type is text: `text/*`, a `+json` or `+xml` type, or one of
-  `application/json`, `application/xml`, `application/yaml`,
-  `application/x-yaml`, `application/toml`, `application/javascript`,
-  `application/sql`, `application/csv` and a few more (`_TEXT_TYPES` in
-  `policy.py`). Such a payload is decoded as UTF-8, and each invalid byte is
-  replaced; or
-- whatever media type it gives, or with none, its first 4096 base64
-  characters decode to UTF-8 with no NUL byte. The media type is the sender's
-  word, so text sent as `input_audio` or as `image/png` is scanned too.
+**Binary data.** A payload is skipped as binary data only when both are true:
 
-Image, audio, PDF and Office data fails the second test in its first bytes (a
-PNG starts with `0x89`, a JPEG with `0xFF`, a WAV header holds NUL bytes), so
-it is skipped as before, and its cost is one decode of 4096 characters.
+- its first bytes match a known binary format: PNG, JPEG, GIF, WebP and WAV
+  (`RIFF`), BMP, TIFF, OGG, FLAC, MP3 (an ID3 tag or a frame header), AAC,
+  ISO media (`ftyp`: MP4, MOV, HEIC, AVIF), WebM and Matroska, PDF, ZIP
+  (with `.docx` and `.xlsx`), old Office files, gzip and 7z
+  (`_SIGNATURES` in `policy.py`); and
+- its start, middle and end (4096 base64 characters each, or all of a short
+  payload) do not decode mostly to text: less than 80 % of the characters
+  are printable or white space. Compressed image and audio data reaches
+  about 40 %.
 
-The gate does not change an attachment. Masking a value would change the
-file's bytes and length without the sender seeing it, so a finding there is
-treated as in a scan-only string: a blocked or redact-only finding refuses the
-request (403, count key `attachment`), and any other finding (an email in a
-CSV) passes. A redact-only type is therefore refused in an attachment, not
-masked.
+The media type that the request declares does not decide this. It is the
+sender's word, so text sent as `input_audio` or as `image/png` is scanned. A
+signature alone is not enough either: a PNG signature in front of a `.env`
+file does not hide it, and a PDF whose start is text is skipped only when its
+middle and end are binary. Every other payload is decoded as text. The cost
+for an image is three decodes of 4096 characters.
 
-The decoded text of all text attachments in one body may be at most
+**Text encoding.** A payload is decoded with each invalid byte replaced, in:
+
+1. UTF-8 or UTF-16, when it starts with a byte-order mark;
+2. UTF-16 LE or BE, when its first 512 bytes have a NUL in every other byte
+   (Latin text in UTF-16);
+3. the `charset` of a `data:` URL (`data:text/plain;charset=utf-16le;base64,…`),
+   when Python knows it as a text encoding;
+4. else UTF-8. A Latin-1 or cp1252 file loses only its non-ASCII characters.
+
+A `data:` URL payload that is loose (URL-safe, unpadded or wrapped) or shorter
+than 256 characters, and that does not decode mostly to text, is also scanned
+as written: it may be a token that only looks like base64.
+
+**Findings.** The gate does not change an attachment. Masking a value would
+change the file's bytes and length without the sender seeing it, so a finding
+there is treated as in a scan-only string: a blocked or redact-only finding
+refuses the request (403, count key `attachment`), and any other finding (an
+email in a CSV) passes. A redact-only type is therefore refused in an
+attachment, not masked.
+
+**Size.** The decoded text of all text attachments in one body may be at most
 `CORPUS_SCAN_GATE_SECRETSCAN_MAX_BYTES` (the sidecar's size limit, which this
 text counts towards). A body over it is refused (413, `too_large_to_scan`)
-before any of it is decoded. Only text counts: a large image does not.
+before any of it is decoded. Only text counts: a large image does not. The
+limit and the decode also apply when the sidecar is disabled, because
+corpus-detect still scans the text: a private key in a text attachment is
+found without the sidecar.
 
-Not found: text in another encoding (UTF-16, which holds NUL bytes), base64
-nested twice, a compressed file, and the text inside a PDF or an Office file
-(`.docx`, `.xlsx`). Extracting that text would need a parser for each format
-inside the gate, with its own cost and attack surface. Route such files to a
-model where a secret in them is acceptable, or keep them off a secret-only
-route.
+**Not found:** a value placed on purpose in the binary part of a real image
+or other binary file, base64 nested twice, a compressed file, an encoding
+other than the ones above (UTF-32 without a `charset`), and the text inside a
+PDF or an Office file. Extracting that text would need a parser for each
+format inside the gate, with its own cost and attack surface. Keep such files
+off a route where a secret in them must not leave.
 
 The scan-only strings go to the sidecar in the same call as the free text, so
 a body still costs one sidecar call, and the size limit counts them. The
