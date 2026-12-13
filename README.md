@@ -59,8 +59,10 @@ reasoning, `system`, `instructions`, `input`, `prompt`, tool-call arguments and
 outputs, and tool descriptions. It never changes any other value (ids, names,
 `model`, tool input schemas, `thinking` blocks, keys). A blocked or redact-only
 finding there refuses the request (403); any other finding there passes.
-Inline base64 image, audio and file data in the known content parts is not
-scanned. See [what is scanned](docs/policy.md#what-is-scanned).
+Inline base64 data in the known content parts is not scanned as a string. A
+text attachment there (a `.env` or JSON file) is decoded and its text scanned;
+a blocked or redact-only finding in it refuses the request. Image, audio, PDF
+and Office data is skipped. See [what is scanned](docs/policy.md#what-is-scanned).
 
 ## Environment
 

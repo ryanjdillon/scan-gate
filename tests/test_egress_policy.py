@@ -19,6 +19,7 @@ from corpus_detect import Span
 
 from scan_gate.config import Settings
 from scan_gate.egress.policy import (
+    ATTACHMENT,
     MAX_REDACT_VALUES,
     RESIDUAL,
     SCAN_ONLY,
@@ -1463,6 +1464,184 @@ def test_file_data_outside_a_typed_content_part_is_scanned(scanner, fields):
     finds(scanner, TOKEN_BLOB)
     verdict = inspect(_with(**fields), policy=EgressPolicy(), scanner=scanner)
     assert (verdict.action, verdict.status) == ("refuse", 403)
+
+
+# --------------------------------------------------------------------------- #
+# inline text attachments
+# --------------------------------------------------------------------------- #
+# A .env file holding a token, long enough to be taken for binary data bare.
+ENV_TEXT = "# service settings\n" * 12 + f"GITHUB_TOKEN={FAKE_GHP}\n"
+ENV_B64 = base64.b64encode(ENV_TEXT.encode()).decode()
+
+
+def _content(*parts) -> bytes:
+    return _with(messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}, *parts]}])
+
+
+def _anthropic_source(part_type: str, media_type: str, data: str) -> dict:
+    return {
+        "type": part_type,
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            _content(
+                {"type": "image_url", "image_url": {"url": f"data:text/plain;base64,{ENV_B64}"}}
+            ),
+            id="image-url-text-data-url",
+        ),
+        pytest.param(
+            _content({"type": "input_audio", "input_audio": {"data": ENV_B64, "format": "wav"}}),
+            id="input-audio-data",
+        ),
+        pytest.param(
+            _content({"type": "file", "file": {"file_data": ENV_B64, "filename": ".env"}}),
+            id="file-data-bare",
+        ),
+        pytest.param(
+            _content(
+                {"type": "file", "file": {"file_data": f"data:application/json;base64,{ENV_B64}"}}
+            ),
+            id="file-data-json-data-url",
+        ),
+        pytest.param(
+            _content(_anthropic_source("document", "text/plain", ENV_B64)),
+            id="anthropic-text-document",
+        ),
+        pytest.param(
+            _content(_anthropic_source("image", "image/png", ENV_B64)),
+            id="anthropic-image-holding-text",
+        ),
+        pytest.param(
+            _with(
+                input=[
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_file", "file_data": f"data:;base64,{ENV_B64}"},
+                        ],
+                    }
+                ]
+            ),
+            id="responses-input-file-untyped-data-url",
+        ),
+        pytest.param(
+            _with(
+                input=[
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": f"data:text/csv;base64,{ENV_B64}"}
+                        ],
+                    }
+                ]
+            ),
+            id="responses-input-image-csv",
+        ),
+    ],
+)
+def test_a_secret_in_a_base64_text_attachment_is_refused(scanner, body):
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+    sent = scanner.spans.call_args.args[0]
+    assert ENV_TEXT in sent and ENV_B64 not in sent
+
+
+def test_a_private_key_in_a_text_attachment_is_found_by_corpus_detect(scanner):
+    data = base64.b64encode(f"notes\n{FAKE_PRIVATE_KEY}\n".encode() * 2).decode()
+    verdict = inspect(
+        _content(_anthropic_source("document", "text/plain", data)),
+        policy=EgressPolicy(),
+        scanner=scanner,
+    )
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+    assert "private_key" in verdict.detail
+
+
+def test_a_redact_only_value_in_a_text_attachment_is_refused(scanner):
+    text = f"{FAKE_PASSWORD_LINE}\n" * 8
+    reports_context_once(scanner)
+    body = _content(
+        {"type": "file", "file": {"file_data": base64.b64encode(text.encode()).decode()}}
+    )
+    verdict = inspect(body, policy=_redact_only_policy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+
+
+def test_an_unblocked_finding_in_a_text_attachment_passes_unchanged(scanner):
+    data = base64.b64encode(b"mail alice@example.org about it\n" * 10).decode()
+    body = _content({"type": "file", "file": {"file_data": data}})
+    assert inspect(body, policy=EgressPolicy(), scanner=scanner).action == "pass"
+
+
+# Starts like a PNG (0x89 is not valid UTF-8) and holds no NUL byte.
+PNG_LIKE = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(1, 256)) * 16).decode()
+
+
+def test_binary_data_is_not_decoded_as_text(policy, scanner):
+    body = _content(
+        _anthropic_source("image", "image/png", PNG_LIKE),
+        {"type": "input_audio", "input_audio": {"data": BLOB, "format": "wav"}},
+        {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{PNG_LIKE}"}},
+        {"type": "image_url", "image_url": {"url": "data:text/plain;base64,"}},
+    )
+    assert inspect(body, policy=policy, scanner=scanner).action == "pass"
+    sent = scanner.spans.call_args.args[0]
+    assert "PNG" not in sent and PNG_LIKE[:64] not in sent and BLOB[:64] not in sent
+
+
+def test_a_payload_sent_twice_is_decoded_once_with_its_text_type(scanner):
+    # Not valid UTF-8: only the declared text type makes it text.
+    data = base64.b64encode(f"\xff {FAKE_GHP}\n".encode("latin-1") * 10).decode()
+    finds(scanner, FAKE_GHP)
+    body = _content(
+        _anthropic_source("document", "text/plain", data),
+        _anthropic_source("image", "image/png", data),
+    )
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+    assert scanner.spans.call_args.args[0].count(FAKE_GHP) == 10
+
+
+def test_a_character_cut_at_the_sniff_end_is_still_text(scanner):
+    # 3071 ASCII bytes, then a 2-byte character across the 3072-byte sample.
+    text = "x" * 3071 + "\u00e9" + f" {FAKE_GHP}"
+    finds(scanner, FAKE_GHP)
+    body = _content(
+        {"type": "file", "file": {"file_data": base64.b64encode(text.encode()).decode()}}
+    )
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+
+
+def test_text_attachments_over_the_decode_limit_are_refused(scanner):
+    body = _content(
+        {"type": "file", "file": {"file_data": ENV_B64}},
+        _anthropic_source("document", "text/plain", base64.b64encode(b"y" * 300).decode()),
+    )
+    limit = len(ENV_TEXT) + 100
+    verdict = inspect(body, policy=EgressPolicy(decode_max_bytes=limit), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 413)
+    assert verdict.detail == "too_large_to_scan"
+    scanner.spans.assert_not_called()
+
+
+def test_a_large_image_is_not_held_to_the_decode_limit(scanner):
+    body = _content(_anthropic_source("image", "image/png", PNG_LIKE))
+    verdict = inspect(body, policy=EgressPolicy(decode_max_bytes=16), scanner=scanner)
+    assert verdict.action == "pass"
+
+
+def test_the_decode_limit_is_the_sidecar_size_limit():
+    config = Settings(scan_gate_secretscan_max_bytes=1234)
+    assert EgressPolicy.from_settings(config).decode_max_bytes == 1234
 
 
 # --------------------------------------------------------------------------- #

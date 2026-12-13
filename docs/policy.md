@@ -18,8 +18,9 @@ oversized body gets a 413; otherwise every string in the body is scanned by
 corpus-detect and the [secretscan sidecar](#the-secret-scan-sidecar) (see
 [What is scanned](#what-is-scanned)), free text is redacted, and a finding in
 `CORPUS_SCAN_GATE_BLOCK_TYPES` gets a 403, as does a redact-only finding in a
-scan-only string. A body whose text
-is too large for the sidecar gets a 413 (`too_large_to_scan`). An error inside the policy is
+scan-only string or in a [text attachment](#inline-text-attachments). A body
+whose text is too large for the sidecar, or whose text attachments are too
+large to decode, gets a 413 (`too_large_to_scan`). An error inside the policy is
 always refused (`scan_error`), never passed and never left to the proxy, whatever
 the settings, and so is any sidecar failure. Refusals carry an OpenAI-style JSON error.
 `SKIP_MODELS` takes exact names, not patterns, so a typo can only make the gate
@@ -79,13 +80,15 @@ the body, so the scan sees every digit, and a redacted body writes it back
 unchanged (`0.70` stays `0.70`). Each distinct scan-only string is
 scanned once, as it cannot change.
 
-**Inline binary data** is not scanned. Base64 image, audio and file data would
-only fill the sidecar's size limit and match high-entropy rules. Only these
-content-part shapes are skipped, and only in a real content part: a dict in a
-`content` list (or a Responses `function_call_output` `output` list) whose
-`type` names the shape. They are skipped only when the
-value is a `data:` URL with a standard base64 payload or, where noted, bare
-standard base64 of at least 256 characters:
+**Inline payloads** are not scanned as strings. Base64 image, audio and file
+data would only fill the sidecar's size limit and match high-entropy rules.
+When a payload is text, its decoded text is scanned instead; see
+[Inline text attachments](#inline-text-attachments). Only these content-part
+shapes hold a payload, and only in a real content part: a dict in a `content`
+list (or a Responses `function_call_output` `output` list) whose `type` names
+the shape. They hold one only when the value is a `data:` URL with a standard
+base64 payload or, where noted, bare standard base64 of at least 256
+characters:
 
 - OpenAI chat `image_url` part's `image_url.url` and Responses `input_image`
   part's `image_url`: a `data:` URL;
@@ -93,13 +96,52 @@ standard base64 of at least 256 characters:
   `file_data`: also bare base64;
 - OpenAI `input_audio` part's `input_audio.data`: bare base64;
 - Anthropic `image` and `document` part's `source.data`, when `source.type` is
-  `base64`: bare base64.
+  `base64`: bare base64, with the media type in `source.media_type`.
 
 Any other value under these keys is scanned like any other string: an `https`
 image URL, a text document source, a short value such as a raw access key, or
 the same key outside its content part (`metadata.image_url`). Binary data in
-any other shape is scanned too: a large blob then gets a 413, never a pass. A
-secret hidden in base64 inside a skipped payload is not found.
+any other shape is scanned too: a large blob then gets a 413, never a pass.
+
+### Inline text attachments
+
+A text file sent as a base64 payload (a `.env` file as `file_data`, a
+`data:text/plain;base64,…` URL, an Anthropic `document` with
+`media_type: text/plain`) is decoded, and its text is scanned in the same
+sidecar call and by corpus-detect. A payload is text when:
+
+- its media type is text: `text/*`, a `+json` or `+xml` type, or one of
+  `application/json`, `application/xml`, `application/yaml`,
+  `application/x-yaml`, `application/toml`, `application/javascript`,
+  `application/sql`, `application/csv` and a few more (`_TEXT_TYPES` in
+  `policy.py`). Such a payload is decoded as UTF-8, and each invalid byte is
+  replaced; or
+- whatever media type it gives, or with none, its first 4096 base64
+  characters decode to UTF-8 with no NUL byte. The media type is the sender's
+  word, so text sent as `input_audio` or as `image/png` is scanned too.
+
+Image, audio, PDF and Office data fails the second test in its first bytes (a
+PNG starts with `0x89`, a JPEG with `0xFF`, a WAV header holds NUL bytes), so
+it is skipped as before, and its cost is one decode of 4096 characters.
+
+The gate does not change an attachment. Masking a value would change the
+file's bytes and length without the sender seeing it, so a finding there is
+treated as in a scan-only string: a blocked or redact-only finding refuses the
+request (403, count key `attachment`), and any other finding (an email in a
+CSV) passes. A redact-only type is therefore refused in an attachment, not
+masked.
+
+The decoded text of all text attachments in one body may be at most
+`CORPUS_SCAN_GATE_SECRETSCAN_MAX_BYTES` (the sidecar's size limit, which this
+text counts towards). A body over it is refused (413, `too_large_to_scan`)
+before any of it is decoded. Only text counts: a large image does not.
+
+Not found: text in another encoding (UTF-16, which holds NUL bytes), base64
+nested twice, a compressed file, and the text inside a PDF or an Office file
+(`.docx`, `.xlsx`). Extracting that text would need a parser for each format
+inside the gate, with its own cost and attack surface. Route such files to a
+model where a secret in them is acceptable, or keep them off a secret-only
+route.
 
 The scan-only strings go to the sidecar in the same call as the free text, so
 a body still costs one sidecar call, and the size limit counts them. The

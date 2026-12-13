@@ -24,9 +24,13 @@ The policy, in order:
    ``batch_max_bytes`` to a scanned model. Batch jobs must cap their input before
    sending; this refuses an uncapped one (413) before it reaches a provider.
 4. Every string in the body, dict keys included, is scanned by corpus-detect
-   and the Betterleaks sidecar (one sidecar call per body), except a binary
-   payload under a known key (:func:`_is_binary`); numbers are scanned as
-   text. Free text is redacted (:func:`_text_slots`). Every other string is
+   and the Betterleaks sidecar (one sidecar call per body), except an inline
+   base64 payload under a known key (:func:`_inline_payload`); numbers are
+   scanned as text. A payload that is text is decoded and its text scanned
+   instead; a blocked or redact-only finding there refuses (403,
+   :data:`ATTACHMENT`), and a text payload over ``decode_max_bytes`` refuses
+   (413, ``too_large_to_scan``). Image, audio and other binary data is
+   skipped. Free text is redacted (:func:`_text_slots`). Every other string is
    only scanned: a rewrite there could break the request, so a finding in it
    that would refuse or that cannot be masked refuses the request (403,
    :data:`SCAN_ONLY`), and any other finding there passes. A finding whose
@@ -52,6 +56,7 @@ Only detection *types and counts* are logged, never a matched value or a body.
 from __future__ import annotations
 
 import base64
+import codecs
 import html
 import json
 import logging
@@ -107,6 +112,18 @@ MAX_REDACT_VALUES = 32
 #: example) is not counted, and the request passes.
 SCAN_ONLY = "scan_only"
 
+#: The count key for a body with a blocked or redact-only finding in the
+#: decoded text of an inline payload (a text file sent as base64). The payload
+#: is the file the sender attached, so the gate does not change it: a masked
+#: value would change the file's bytes and length without the sender seeing
+#: it. Such a finding cannot be masked, so it always refuses, as in a scan-only
+#: string; a finding of any other type there is not counted.
+ATTACHMENT = "attachment"
+
+#: The largest decoded text of all inline text payloads of one body, by
+#: default: the sidecar's default size limit, which this text counts towards.
+DECODE_MAX_BYTES = 8 * 1024 * 1024
+
 #: How many scan-only strings corpus-detect checks in one call before it checks
 #: each string of a group with a finding on its own; see :func:`_scan_only_spans`.
 _DETECT_GROUP = 64
@@ -130,6 +147,7 @@ class EgressPolicy:
     skip_models: frozenset[str] = field(default_factory=frozenset)
     batch_clients: frozenset[str] = field(default_factory=frozenset)
     batch_max_bytes: int = 65536
+    decode_max_bytes: int = DECODE_MAX_BYTES
 
     @classmethod
     def from_settings(cls, config: Settings | None = None) -> EgressPolicy:
@@ -142,6 +160,7 @@ class EgressPolicy:
             skip_models=_names(config.scan_gate_skip_models),
             batch_clients=_names(config.scan_gate_batch_clients),
             batch_max_bytes=config.scan_gate_batch_max_bytes,
+            decode_max_bytes=config.scan_gate_secretscan_max_bytes,
         )
 
     def blocks(self, entity_type: str) -> bool:
@@ -299,18 +318,28 @@ _BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 _DATA_URL = re.compile(r"data:[^,]*;base64,")
 
 
+#: An inline payload: its base64 text and its declared media type, in lower
+#: case (``""`` when the request gives none).
+_Blob = tuple[str, str]
+
+
 def _is_base64(value: str) -> bool:
     return len(value) % 4 == 0 and _BASE64.fullmatch(value) is not None
 
 
-def _is_data_url(value: str) -> bool:
+def _data_url(value: str) -> _Blob | None:
+    """The payload and media type of a ``data:`` URL with a base64 payload."""
     header = _DATA_URL.match(value)
-    return header is not None and _is_base64(value[header.end() :])
+    if header is None or not _is_base64(payload := value[header.end() :]):
+        return None
+    return payload, value[5 : header.end()].split(";")[0].strip().lower()
 
 
-def _is_blob(value: str) -> bool:
-    """A ``data:`` URL with a base64 payload, or long bare base64."""
-    return _is_data_url(value) or (len(value) >= MIN_BINARY_LEN and _is_base64(value))
+def _blob(value: str) -> _Blob | None:
+    """A ``data:`` URL with a base64 payload, or long bare base64 (no media type)."""
+    if (found := _data_url(value)) is not None:
+        return found
+    return (value, "") if len(value) >= MIN_BINARY_LEN and _is_base64(value) else None
 
 
 #: The keys whose list holds content parts: a message's or item's ``content``,
@@ -322,21 +351,24 @@ _PART_LISTS = frozenset({"content", "output"})
 _SOURCES = (("image", "source"), ("document", "source"))
 
 
-def _is_binary(
+def _inline_payload(
     container: dict[str, Any], key: str, holder: Any, slot: Any, value: str, parts: set[int]
-) -> bool:
-    """Whether ``container[key]`` is an inline binary payload, which is not
-    scanned. ``container`` is ``holder[slot]``, when a dict holds it, and
-    ``parts`` holds the ``id`` of each content part: a dict in a list under a
-    key in :data:`_PART_LISTS`.
+) -> _Blob | None:
+    """The inline payload that ``container[key]`` holds, or ``None``.
+    ``container`` is ``holder[slot]``, when a dict holds it, and ``parts``
+    holds the ``id`` of each content part: a dict in a list under a key in
+    :data:`_PART_LISTS`.
 
-    Base64 image, audio or file data would only fill the sidecar's size limit
-    and match high-entropy rules. Only these content-part shapes are skipped,
-    and only when the value is a ``data:`` URL with a base64 payload or, where
-    noted, bare base64 of at least :data:`MIN_BINARY_LEN` characters. The part
-    must be a real content part whose ``type`` names the shape, so the same
-    keys elsewhere (``metadata``) are scanned. Anything else under these keys,
-    and binary data in any other shape, is still scanned:
+    The string itself is not scanned: base64 image, audio or file data would
+    only fill the sidecar's size limit and match high-entropy rules. Its text
+    is decoded and scanned instead, when it is text
+    (:func:`_attachment_texts`). Only these content-part shapes hold a
+    payload, and only when the value is a ``data:`` URL with a base64 payload
+    or, where noted, bare base64 of at least :data:`MIN_BINARY_LEN`
+    characters. The part must be a real content part whose ``type`` names the
+    shape, so the same keys elsewhere (``metadata``) are scanned as strings.
+    Anything else under these keys, and binary data in any other shape, is
+    scanned as a string:
 
     - OpenAI chat ``image_url`` part's ``image_url.url`` and Responses
       ``input_image`` part's ``image_url``: a ``data:`` URL;
@@ -344,21 +376,108 @@ def _is_binary(
       ``input_file`` part's ``file_data``: also bare base64;
     - OpenAI ``input_audio`` part's ``input_audio.data``: bare base64;
     - Anthropic ``image`` and ``document`` part's ``source.data`` with
-      ``source.type`` ``base64``: bare base64.
+      ``source.type`` ``base64``: bare base64, typed by ``source.media_type``.
     """
     own = container.get("type") if id(container) in parts else None
     outer = (holder.get("type"), slot) if id(holder) in parts else None
     if key == "image_url":
-        return own == "input_image" and _is_data_url(value)
+        return _data_url(value) if own == "input_image" else None
     if key == "url":
-        return outer == ("image_url", "image_url") and _is_data_url(value)
+        return _data_url(value) if outer == ("image_url", "image_url") else None
     if key == "file_data":
-        return (own == "input_file" or outer == ("file", "file")) and _is_blob(value)
+        return _blob(value) if own == "input_file" or outer == ("file", "file") else None
     if key == "data" and outer == ("input_audio", "input_audio"):
-        return _is_blob(value)
+        return _blob(value)
     if key == "data" and container.get("type") == "base64" and outer in _SOURCES:
-        return _is_blob(value)
-    return False
+        found = _blob(value)
+        media_type = container.get("media_type")
+        if found is not None and not found[1] and isinstance(media_type, str):
+            return found[0], media_type.strip().lower()
+        return found
+    return None
+
+
+#: The media types, besides ``text/*`` and ``+json`` / ``+xml`` types, whose
+#: payload is always decoded as text.
+_TEXT_TYPES = frozenset(
+    {
+        "application/json",
+        "application/x-ndjson",
+        "application/jsonl",
+        "application/xml",
+        "application/yaml",
+        "application/x-yaml",
+        "application/toml",
+        "application/javascript",
+        "application/ecmascript",
+        "application/sql",
+        "application/csv",
+        "application/graphql",
+        "application/x-sh",
+        "application/x-httpd-php",
+        "application/x-www-form-urlencoded",
+    }
+)
+
+#: How many base64 characters of a payload with no text media type are decoded
+#: to tell text from binary data.
+_SNIFF_CHARS = 4096
+
+
+def _is_text_type(media_type: str) -> bool:
+    return (
+        media_type.startswith("text/")
+        or media_type in _TEXT_TYPES
+        or media_type.endswith(("+json", "+xml"))
+    )
+
+
+def _looks_like_text(payload: str) -> bool:
+    """Whether the start of a base64 payload decodes to UTF-8 text with no NUL.
+
+    Image, audio, PDF and Office data fail this in their first bytes (a PNG
+    starts with ``0x89``, a JPEG with ``0xFF``, a WAV header holds NUL bytes).
+    A character cut off at the end of the sample is not an error.
+    """
+    head = payload[:_SNIFF_CHARS]
+    raw = base64.b64decode(head)
+    if b"\0" in raw:
+        return False
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(raw, final=len(head) == len(payload))
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _attachment_texts(blobs: dict[str, str], max_bytes: int) -> list[str]:
+    """The decoded text of each inline payload (``{payload: media type}``) that
+    is text.
+
+    A payload is text when its declared media type is (:func:`_is_text_type`),
+    or when its start decodes to text (:func:`_looks_like_text`), whatever
+    type it declares: the type is the sender's word, and text sent as
+    ``input_audio`` or ``image/png`` must not leave unscanned. Text is decoded
+    as UTF-8, with each invalid byte replaced. Text in another encoding
+    (UTF-16) is taken for binary data and skipped, and so is the text inside
+    a PDF or an Office file: extracting it would need a parser for each
+    format in the gate.
+
+    Raises :class:`SecretScanTooLarge` when the decoded text of all payloads
+    together would be over ``max_bytes``, before it is decoded: a text
+    attachment that cannot be scanned must not pass.
+    """
+    texts: list[str] = []
+    total = 0
+    for payload, media_type in blobs.items():
+        if not payload or not (_is_text_type(media_type) or _looks_like_text(payload)):
+            continue
+        total += len(payload) // 4 * 3
+        if total > max_bytes:
+            log.warning("egress: text attachments over the %d-byte decode limit", max_bytes)
+            raise SecretScanTooLarge("too_large_to_scan")
+        texts.append(base64.b64decode(payload).decode("utf-8", errors="replace"))
+    return texts
 
 
 class Number:
@@ -421,10 +540,14 @@ def dumps(data: Any, *, ensure_ascii: bool = True) -> str:
     return re.sub(f'"{marker}:([0-9]+)"', lambda m: numbers[int(m[1])], text)
 
 
-def _scan_only_texts(data: dict[str, Any], rewritable: set[tuple[int, Any]]) -> list[str]:
+def _scan_only_texts(
+    data: dict[str, Any], rewritable: set[tuple[int, Any]]
+) -> tuple[list[str], dict[str, str]]:
     """Every distinct string in ``data`` that is not in ``rewritable`` (as
-    ``(id(container), key)``) or binary: each dict key, each other string
-    value, and the JSON text of each number, in the order first found.
+    ``(id(container), key)``) or an inline payload: each dict key, each other
+    string value, and the JSON text of each number, in the order first found.
+    Also each distinct inline payload (:func:`_inline_payload`), as
+    ``{payload: media type}``; a text media type wins over another one.
 
     A key is never rewritten: a schema's property names are listed again in its
     ``required``, and tool input keys are argument names. A number is scanned,
@@ -434,6 +557,7 @@ def _scan_only_texts(data: dict[str, Any], rewritable: set[tuple[int, Any]]) -> 
     explicit stack, so deep nesting costs no more than flat data.
     """
     texts: dict[str, None] = {}
+    blobs: dict[str, str] = {}
     parts: set[int] = set()
     # Each entry: a dict or list, the dict that holds it (for a list's items,
     # the list's holder), and the key it sits under there.
@@ -458,9 +582,14 @@ def _scan_only_texts(data: dict[str, Any], rewritable: set[tuple[int, Any]]) -> 
                 texts[json.dumps(value)] = None
             elif not isinstance(value, str) or (id(obj), key) in rewritable:
                 continue
-            elif not (is_dict and _is_binary(obj, key, holder, slot, value, parts)):
+            elif (
+                not is_dict
+                or (found := _inline_payload(obj, key, holder, slot, value, parts)) is None
+            ):
                 texts[value] = None
-    return list(texts)
+            elif not _is_text_type(blobs.get(found[0], "")):
+                blobs[found[0]] = found[1]
+    return list(texts), blobs
 
 
 def _scan_only_spans(texts: list[str]) -> list[list[Span]]:
@@ -659,6 +788,7 @@ def redact_payload(
     scanner: SecretScanner | None,
     redact_only_types: frozenset[str] = frozenset(),
     blocks: Callable[[str], bool] | None = None,
+    decode_max_bytes: int = DECODE_MAX_BYTES,
 ) -> dict[str, int]:
     """Scan every string of a model request body, and redact its free text in place.
 
@@ -681,7 +811,10 @@ def redact_payload(
     (:func:`_scan_only_texts`): it is not changed. A finding in it of a type in
     ``redact_only_types``, or one that ``blocks`` (default: every type), is
     counted and adds :data:`SCAN_ONLY`; any other finding there is left out.
-    Inline binary data (:func:`_is_binary`) is not scanned.
+    An inline payload (:func:`_inline_payload`) is not scanned as a string.
+    When it is text, its decoded text (:func:`_attachment_texts`, at most
+    ``decode_max_bytes``) is scanned like a scan-only string, but a finding
+    there adds :data:`ATTACHMENT`.
 
     Each free text is redacted by corpus-detect together with the ``scanner``'s
     spans for it. The scan-only strings go in the same scanner call, after the
@@ -695,8 +828,9 @@ def redact_payload(
     """
     slots = _text_slots(data)
     texts = [container[key] for container, key in slots]
-    fixed = _scan_only_texts(data, {(id(container), key) for container, key in slots})
-    per_text, values, counts = scan_body(scanner, texts + fixed, redact_only_types)
+    fixed, blobs = _scan_only_texts(data, {(id(container), key) for container, key in slots})
+    attached = _attachment_texts(blobs, decode_max_bytes)
+    per_text, values, counts = scan_body(scanner, texts + fixed + attached, redact_only_types)
     for (container, key), text, extra in zip(slots, texts, per_text[: len(texts)], strict=True):
         result = redact(text, extra_spans=extra)
         container[key] = result.text
@@ -709,12 +843,17 @@ def redact_payload(
         for span in extra:
             if span.entity_type not in result.counts:
                 counts[span.entity_type] = counts.get(span.entity_type, 0) + 1
-    for spans in (*per_text[len(texts) :], *_scan_only_spans(fixed)):
-        for span in spans:
-            t = span.entity_type
-            if t in redact_only_types or blocks is None or blocks(t):
-                counts[t] = counts.get(t, 0) + 1
-                counts[SCAN_ONLY] = 1
+    split = len(texts) + len(fixed)
+    for key, sidecar, strings in (
+        (SCAN_ONLY, per_text[len(texts) : split], fixed),
+        (ATTACHMENT, per_text[split:], attached),
+    ):
+        for spans in (*sidecar, *_scan_only_spans(strings)):
+            for span in spans:
+                t = span.entity_type
+                if t in redact_only_types or blocks is None or blocks(t):
+                    counts[t] = counts.get(t, 0) + 1
+                    counts[key] = 1
     if residual_values(data, values):
         counts[RESIDUAL] = 1
     return counts
@@ -779,7 +918,9 @@ def inspect(
         )
 
     try:
-        counts = redact_payload(data, scanner, policy.redact_only_types, policy.blocks)
+        counts = redact_payload(
+            data, scanner, policy.redact_only_types, policy.blocks, policy.decode_max_bytes
+        )
     except SecretScanTooLarge:
         log.warning("egress: refusing a body whose text is too large to scan")
         return refusal(
@@ -791,7 +932,7 @@ def inspect(
     blocked = {
         t
         for t in counts
-        if t in (UNLOCATED, SHORT, RESIDUAL, TOO_MANY, SCAN_ONLY) or policy.blocks(t)
+        if t in (UNLOCATED, SHORT, RESIDUAL, TOO_MANY, SCAN_ONLY, ATTACHMENT) or policy.blocks(t)
     }
     if blocked:
         log.warning("egress: refusing request body; types=%s", sorted(blocked))
