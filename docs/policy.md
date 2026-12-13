@@ -128,9 +128,10 @@ sidecar call and by corpus-detect.
   (with `.docx` and `.xlsx`), old Office files, gzip and 7z
   (`_SIGNATURES` in `policy.py`); and
 - its start, middle and end (4096 base64 characters each, or all of a short
-  payload) do not decode mostly to text: less than 80 % of the characters
-  are printable or white space. Compressed image and audio data reaches
-  about 40 %.
+  payload) do not decode mostly to text, in the encoding below or in UTF-8:
+  less than 80 % of the characters are printable or white space. Compressed
+  image and audio data reaches about 40 %. A loose `data:` URL payload is
+  sampled the same way, with white space removed from each window.
 
 The media type that the request declares does not decide this. It is the
 sender's word, so text sent as `input_audio` or as `image/png` is scanned. A
@@ -148,6 +149,11 @@ for an image is three decodes of 4096 characters.
    when Python knows it as a text encoding;
 4. else UTF-8. A Latin-1 or cp1252 file loses only its non-ASCII characters.
 
+When the encoding is not UTF-8, the payload is also decoded as UTF-8, and
+both texts are scanned. So a wrong `charset` label (ASCII labelled `utf-16`,
+`utf-32`, `cp037` or `utf-7`), or a UTF-16 start in front of UTF-8 text,
+does not hide the plain bytes. Both texts count towards the size limit.
+
 A `data:` URL payload that is loose (URL-safe, unpadded or wrapped) or shorter
 than 256 characters, and that does not decode mostly to text, is also scanned
 as written: it may be a token that only looks like base64.
@@ -161,16 +167,22 @@ attachment, not masked.
 
 **Size.** The decoded text of all text attachments in one body may be at most
 `CORPUS_SCAN_GATE_SECRETSCAN_MAX_BYTES` (the sidecar's size limit, which this
-text counts towards). A body over it is refused (413, `too_large_to_scan`)
-before any of it is decoded. Only text counts: a large image does not. The
+text counts towards). Each decode counts, and so does a payload scanned as
+written. A body over it is refused (413, `too_large_to_scan`) before any of
+it is decoded. Only text counts: a large image does not. A binary format with
+no signature in the list (AIFF, ICO) is decoded as text, so a large one gets
+a 413. The
 limit and the decode also apply when the sidecar is disabled, because
 corpus-detect still scans the text: a private key in a text attachment is
 found without the sidecar.
 
-**Not found:** a value placed on purpose in the binary part of a real image
-or other binary file, base64 nested twice, a compressed file, an encoding
-other than the ones above (UTF-32 without a `charset`), and the text inside a
-PDF or an Office file. Extracting that text would need a parser for each
+**Not found:** a value in the parts of a real image or other binary file that
+the samples do not cover, base64 nested twice, a compressed file (gzip), a
+pattern made to be just under 80 % printable, an encoding other than the
+ones above (UTF-32 without a `charset`), and the text inside a PDF or an
+Office file. UTF-32 LE text with a byte-order mark starts with `FF FE 00 00`,
+which matches the MP3 frame signature, and decodes as UTF-16 to less than
+80 % printable, so it is skipped. Extracting that text would need a parser for each
 format inside the gate, with its own cost and attack surface. Keep such files
 off a route where a secret in them must not leave.
 
