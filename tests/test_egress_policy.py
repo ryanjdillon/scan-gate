@@ -1714,6 +1714,77 @@ def test_text_in_any_encoding_or_behind_a_signature_is_scanned(scanner, part, de
     assert decoded in scanner.spans.call_args.args[0]
 
 
+@pytest.mark.parametrize("label", ["utf-16", "utf-32", "cp037", "utf-7"])
+def test_a_wrong_charset_label_does_not_hide_ascii_text(scanner, label):
+    finds(scanner, FAKE_GHP)
+    body = _with(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "file",
+                        "file": {
+                            "filename": "a.env",
+                            "file_data": f"data:text/plain;charset={label};base64,{ENV_B64}",
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+    assert ENV_TEXT in scanner.spans.call_args.args[0]
+
+
+def test_a_utf_16_start_does_not_hide_utf_8_text_after_it(scanner):
+    raw = ("x" * 300).encode("utf-16-le") + ENV_TEXT.encode()
+    finds(scanner, FAKE_GHP)
+    verdict = inspect(_content(_file(_b64(raw))), policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+
+
+def _wrap(encoded: str, width: int) -> str:
+    return "\n".join(encoded[i : i + width] for i in range(0, len(encoded), width))
+
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+# Binary noise for the start sample, then text to the end.
+NOISE_THEN_TEXT = _b64(PNG_MAGIC + random.Random(3072).randbytes(3072) + ENV_TEXT.encode() * 1000)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(NOISE_THEN_TEXT + "\n", id="trailing-newline"),
+        pytest.param(NOISE_THEN_TEXT.rstrip("="), id="padding-dropped"),
+        pytest.param(_wrap(NOISE_THEN_TEXT, 97), id="97-character-lines"),
+    ],
+)
+def test_a_loose_payload_is_sampled_at_its_middle_and_end(scanner, payload):
+    assert NOISE_THEN_TEXT.endswith("=")
+    finds(scanner, FAKE_GHP)
+    body = _content({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{payload}"}})
+    verdict = inspect(body, policy=EgressPolicy(), scanner=scanner)
+    assert _refused_as(verdict, f'"{ATTACHMENT}": 1')
+
+
+def test_a_wrapped_image_is_skipped(scanner):
+    wrapped = _wrap(_b64(b"\xff\xd8\xff\xe0" + NOISE), 97)
+    body = _content(
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{wrapped}"}}
+    )
+    assert inspect(body, policy=EgressPolicy(), scanner=scanner).action == "pass"
+    assert "\n" not in scanner.spans.call_args.args[0].replace(SEPARATOR, "")
+
+
+def test_a_payload_scanned_as_written_counts_towards_the_decode_limit(scanner):
+    body = _content({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{AWS_KEY}"}})
+    verdict = inspect(body, policy=EgressPolicy(decode_max_bytes=20), scanner=scanner)
+    assert (verdict.action, verdict.status) == ("refuse", 413)
+
+
 def test_a_url_safe_unpadded_wrapped_data_url_is_decoded(scanner):
     text = ENV_TEXT + "# >>>?\n"
     encoded = base64.urlsafe_b64encode(text.encode()).decode()

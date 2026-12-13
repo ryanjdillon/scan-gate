@@ -334,7 +334,7 @@ def _is_base64(value: str) -> bool:
 def _is_loose_base64(value: str) -> bool:
     if _LOOSE_BASE64.fullmatch(value) is None:
         return False
-    data = len(value) - sum(map(value.count, " \t\r\n="))
+    data = len(value) - sum(map(value.count, _SPACE + "="))
     return data % 4 != 1
 
 
@@ -460,9 +460,11 @@ _SIGNATURES = (
 )
 
 #: How many base64 characters each sample of a payload holds; see
-#: :func:`_samples`. A multiple of 8, so a sample starts on a whole byte pair
-#: and UTF-16 text decodes in step.
+#: :func:`_samples`.
 _SNIFF_CHARS = 4096
+
+#: The white space that a loose ``data:`` URL payload may hold.
+_SPACE = " \t\r\n"
 
 #: The share of characters in a sample, decoded as text, that must be printable
 #: or white space for a payload with a binary signature to count as text.
@@ -494,17 +496,25 @@ def _b64decode(payload: str) -> bytes:
     return base64.b64decode(payload)
 
 
+def _window(payload: str, at: int, width: int) -> bytes:
+    """Decode ``width`` characters of ``payload`` from ``at``, with white space
+    removed and URL-safe characters mapped. The window starts on a whole
+    8-character group of the payload's data (so UTF-16 text decodes in step)
+    and stops at the last whole 4-character group."""
+    before = at - sum(payload.count(c, 0, at) for c in _SPACE) if at else 0
+    chunk = "".join(payload[at : at + width].split()).rstrip("=")
+    chunk = chunk.replace("-", "+").replace("_", "/")[-before % 8 :]
+    return base64.b64decode(chunk[: len(chunk) // 4 * 4])
+
+
 def _samples(payload: str) -> list[bytes]:
     """The decoded start, middle and end of a payload, :data:`_SNIFF_CHARS`
-    base64 characters each, or all of it when it is short. A loose payload
-    (white space can shift the 4-character groups) gives its start only."""
-    if not _is_base64(payload):
-        return [_b64decode(payload[: 2 * _SNIFF_CHARS])[: _SNIFF_CHARS // 4 * 3]]
+    characters each, or all of it (to its last whole 4-character group) when
+    it is short. A loose payload is sampled the same way."""
     if len(payload) <= 3 * _SNIFF_CHARS:
-        return [base64.b64decode(payload)]
-    middle = len(payload) // 2 // 8 * 8
-    end = (len(payload) - _SNIFF_CHARS) // 8 * 8
-    return [base64.b64decode(payload[at : at + _SNIFF_CHARS]) for at in (0, middle, end)]
+        return [_window(payload, 0, len(payload))]
+    middle, end = len(payload) // 2, len(payload) - _SNIFF_CHARS
+    return [_window(payload, at, _SNIFF_CHARS) for at in (0, middle, end)]
 
 
 def _encoding(raw: bytes, charset: str) -> str:
@@ -540,10 +550,11 @@ def _text_share(text: str) -> float:
     return shown / max(len(text), 1)
 
 
-def _is_binary_data(payload: str, encoding: str) -> bool:
-    """Whether a payload is binary data, which is not scanned: its first bytes
-    match a known binary format (:data:`_SIGNATURES`), and its start, middle
-    and end do not decode mostly to text (:data:`_TEXT_SHARE`).
+def _is_binary_data(samples: list[bytes], encoding: str) -> bool:
+    """Whether a payload, given by its :func:`_samples`, is binary data, which
+    is not scanned: its first bytes match a known binary format
+    (:data:`_SIGNATURES`), and its start, middle and end do not decode mostly
+    to text (:data:`_TEXT_SHARE`), in ``encoding`` or in UTF-8.
 
     Everything else is text, whatever it declares. The signature alone is not
     enough: a PNG signature in front of a ``.env`` file must not hide it. The
@@ -551,10 +562,12 @@ def _is_binary_data(payload: str, encoding: str) -> bool:
     objects are text before its compressed streams. They do not catch a value
     placed on purpose in the binary part of a real file.
     """
-    samples = _samples(payload)
     if not _has_signature(samples[0]):
         return False
-    return _text_share("".join(_decode(raw, encoding) for raw in samples)) < _TEXT_SHARE
+    return all(
+        _text_share("".join(_decode(raw, codec) for raw in samples)) < _TEXT_SHARE
+        for codec in {encoding, "utf-8"}
+    )
 
 
 def _attachment_texts(blobs: dict[str, tuple[str, str]], max_bytes: int) -> list[str]:
@@ -566,34 +579,47 @@ def _attachment_texts(blobs: dict[str, tuple[str, str]], max_bytes: int) -> list
     binary: the declared type is the sender's word, and text sent as
     ``input_audio`` or ``image/png`` must not leave unscanned. Text is decoded
     in its :func:`_encoding`, with each invalid byte replaced, so a Latin-1 or
-    cp1252 file loses only its non-ASCII characters. A loose ``data:`` URL
+    cp1252 file loses only its non-ASCII characters. When that encoding is not
+    UTF-8, the payload is also decoded as UTF-8 and both texts are scanned: a
+    wrong ``charset`` label, or a UTF-16 start in front of UTF-8 text, must
+    not hide the plain bytes. A loose ``data:`` URL
     payload, or one shorter than :data:`MIN_BINARY_LEN`, that does not decode
     mostly to text is also scanned as written: it may be a token that only
     looks like base64. Text inside a PDF
     or an Office file is not extracted: that would need a parser for each
     format in the gate.
 
-    Raises :class:`SecretScanTooLarge` when the decoded text of all text
-    payloads together could be over ``max_bytes``, before it is decoded: a
-    text attachment that cannot be scanned must not pass.
+    Raises :class:`SecretScanTooLarge` when the texts of all payloads
+    together (each decode, and each payload scanned as written) could be over
+    ``max_bytes``, before they are decoded: a text attachment that cannot be
+    scanned must not pass.
     """
     texts: list[str] = []
     total = 0
-    for payload, (media_type, charset) in blobs.items():
-        if not payload.strip(" \t\r\n="):
-            continue
-        encoding = _encoding(_samples(payload)[0], charset)
-        if not _is_text_type(media_type) and _is_binary_data(payload, encoding):
-            continue
-        total += len(payload) // 4 * 3 + 3
+
+    def count(size: int) -> None:
+        nonlocal total
+        total += size
         if total > max_bytes:
             log.warning("egress: text attachments over the %d-byte decode limit", max_bytes)
             raise SecretScanTooLarge("too_large_to_scan")
-        text = _decode(_b64decode(payload), encoding)
-        texts.append(text)
-        if (len(payload) < MIN_BINARY_LEN or not _is_base64(payload)) and _text_share(
-            text
-        ) < _TEXT_SHARE:
+
+    for payload, (media_type, charset) in blobs.items():
+        if not payload.strip(" \t\r\n="):
+            continue
+        samples = _samples(payload)
+        encoding = _encoding(samples[0], charset)
+        if not _is_text_type(media_type) and _is_binary_data(samples, encoding):
+            continue
+        encodings = [encoding] if encoding in ("utf-8", "utf-8-sig") else [encoding, "utf-8"]
+        count(len(encodings) * (len(payload) // 4 * 3 + 3))
+        raw = _b64decode(payload)
+        decoded = [_decode(raw, codec) for codec in encodings]
+        texts.extend(decoded)
+        if (len(payload) < MIN_BINARY_LEN or not _is_base64(payload)) and all(
+            _text_share(text) < _TEXT_SHARE for text in decoded
+        ):
+            count(len(payload))
             texts.append(payload)
     return texts
 
