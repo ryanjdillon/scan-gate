@@ -81,7 +81,8 @@ class Settings(BaseSettings):
     # covers a sidecar run with SECRETSCAN_TIMEOUT=4s plus a 1 s margin.
     scan_gate_secretscan_timeout: float = Field(default=5.0, gt=0)
     # The sidecar's SECRETSCAN_MAX_BYTES: a request body over it is refused (413)
-    # without being sent. Keep the two equal.
+    # without being sent. Keep the two equal. It also caps the decoded text of a
+    # body's base64 text attachments, which counts towards the sidecar's limit.
     scan_gate_secretscan_max_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
 
     @field_validator("scan_gate_block_types")

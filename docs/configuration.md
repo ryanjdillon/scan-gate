@@ -107,8 +107,10 @@ corpus-detect's redaction. It fails closed:
   `CORPUS_SCAN_GATE_SECRETSCAN_MAX_BYTES` is refused with a 413
   `request_too_large` and the reason `too_large_to_scan` before anything is
   sent: never skipped. Keep this equal to the sidecar's `SECRETSCAN_MAX_BYTES`
-  (8 MiB). The strings of tool schemas and other structure count too; inline
-  base64 image, audio and file data do not;
+  (8 MiB). The strings of tool schemas and other structure count too, and so
+  does the decoded text of base64 text attachments; inline base64 image, audio
+  and file data does not. The same value caps that decoded text before it is
+  decoded (413 `too_large_to_scan`), also when the sidecar is off;
 - bodies that are not scanned (a model in `SKIP_MODELS`, an unparseable body,
   a batch client's oversized body, an empty JSON object) are not sent.
 
